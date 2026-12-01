@@ -1,0 +1,219 @@
+/* Performance Boost: all UI rules are namespaced; no global layer promotion. */
+[data-agy-perf-block] {
+  content-visibility: auto;
+  contain-intrinsic-size: 120px;
+  contain-intrinsic-size: var(--agy-perf-block-size, 120px);
+  contain-intrinsic-size: auto 120px;
+  contain-intrinsic-size: auto var(--agy-perf-block-size, 120px);
+}
+
+/* Historical content only: leave composer caret and live status animations alone. */
+[data-agy-perf-mode="battery-saver"] [data-agy-perf-block],
+[data-agy-perf-typing] [data-agy-perf-block] {
+  transition: none !important;
+}
+
+.agy-perf-ui {
+  --agy-perf-bg: var(--background, #161820);
+  --agy-perf-fg: var(--foreground, #e7e8ee);
+  --agy-perf-border: var(--border, #3b3f50);
+  --agy-perf-muted: var(--muted-foreground, #989eb1);
+  --agy-perf-accent: var(--primary, #9bb8ff);
+  box-sizing: border-box;
+  color: var(--agy-perf-fg);
+  font: 14px/1.4 system-ui, -apple-system, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+.agy-perf-ui *, .agy-perf-ui *::before, .agy-perf-ui *::after { box-sizing: border-box; }
+.agy-perf-ui[hidden], .agy-perf-ui [hidden] { display: none !important; }
+.agy-perf-ui button, .agy-perf-ui input, .agy-perf-ui select { font: inherit; }
+.agy-perf-ui button, .agy-perf-ui select { color: inherit; }
+.agy-perf-ui button:focus, .agy-perf-ui input:focus, .agy-perf-ui select:focus,
+.agy-perf-orb:focus {
+  outline: 2px solid var(--agy-perf-accent);
+  outline-offset: 2px;
+}
+
+.agy-perf-orb, .agy-perf-hud {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 2147483000;
+  margin: 0;
+  background: var(--agy-perf-bg);
+  border: 1px solid var(--agy-perf-border);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, .2);
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: grab;
+}
+.agy-perf-orb {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--agy-perf-accent);
+  font-size: 23px;
+  line-height: 42px;
+  text-align: center;
+}
+.agy-perf-hud {
+  padding: 8px 11px;
+  max-width: calc(100vw - 24px);
+  border-radius: 999px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11px/1.25 ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.agy-perf-dragging { cursor: grabbing; will-change: transform; }
+
+.agy-perf-palette {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 2147483002;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgba(0, 0, 0, .48);
+  padding: 24px 12px;
+  padding-top: max(24px, env(safe-area-inset-top));
+  -webkit-overflow-scrolling: touch;
+}
+.agy-perf-panel {
+  width: 100%;
+  max-width: 520px;
+  max-height: calc(100vh - 48px);
+  max-height: calc(var(--agy-vvh, 100vh) - 48px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-radius: 16px;
+  border: 1px solid var(--agy-perf-border);
+  background: var(--agy-perf-bg);
+  box-shadow: 0 12px 44px rgba(0, 0, 0, .3);
+  padding: 8px;
+}
+.agy-perf-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  padding: 0 4px 4px 10px;
+}
+.agy-perf-title { font: 600 15px/1.3 system-ui, sans-serif; margin: 0; }
+.agy-perf-dismiss {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  font-size: 25px !important;
+  cursor: pointer;
+}
+.agy-perf-search {
+  width: calc(100% - 12px);
+  min-height: 44px;
+  flex-shrink: 0;
+  margin: 0 6px 8px;
+  border: 1px solid var(--agy-perf-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: transparent;
+  color: var(--agy-perf-fg);
+  font-size: 16px !important;
+}
+.agy-perf-search::placeholder { color: var(--agy-perf-muted); opacity: 1; }
+.agy-perf-commands {
+  position: relative;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  max-height: 44vh;
+  flex: 1 1 auto;
+  -webkit-overflow-scrolling: touch;
+}
+.agy-perf-command {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  margin: 2px 4px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.agy-perf-command[aria-selected="true"] {
+  background: rgba(128, 150, 215, .13);
+  border-color: var(--agy-perf-accent);
+}
+.agy-perf-settings {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 12px;
+  margin: 8px 6px 0;
+  padding: 8px 4px 0;
+  border-top: 1px solid var(--agy-perf-border);
+}
+.agy-perf-mode-label { font-size: 12px; color: var(--agy-perf-muted); }
+.agy-perf-mode {
+  min-width: 126px;
+  min-height: 44px;
+  max-width: 60%;
+  border: 1px solid var(--agy-perf-border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--agy-perf-bg);
+}
+.agy-perf-hint, .agy-perf-empty { color: var(--agy-perf-muted); margin: 8px 14px; font-size: 11px; }
+.agy-perf-empty { padding: 14px 0; font-size: 13px; }
+.agy-perf-hint { flex-shrink: 0; }
+.agy-perf-toast {
+  position: fixed;
+  z-index: 2147483003;
+  left: 50%;
+  bottom: 24px;
+  bottom: max(24px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--agy-perf-border);
+  background: var(--agy-perf-bg);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .2);
+  text-align: center;
+  font-size: 13px;
+  pointer-events: none;
+}
+.agy-perf-copy-buffer {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 2px;
+  height: 2px;
+  font-size: 16px;
+}
+[data-agy-perf-mode="battery-saver"] .agy-perf-ui,
+[data-agy-perf-mode="battery-saver"] .agy-perf-panel,
+[data-agy-perf-typing] .agy-perf-orb {
+  box-shadow: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .agy-perf-ui, .agy-perf-ui * { scroll-behavior: auto; transition: none; animation: none; }
+}
+@media (max-height: 480px) {
+  .agy-perf-palette { padding-top: 8px; padding-bottom: 8px; }
+  .agy-perf-panel { max-height: calc(var(--agy-vvh, 100vh) - 16px); }
+  .agy-perf-hint { display: none; }
+}

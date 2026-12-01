@@ -1,0 +1,1101 @@
+(function(){
+/**
+ * Anime wallpaper fragments share one IIFE, like theme_sync. Load config first.
+ * No network, framework, native bridge, or theme-service dependency.
+ */
+'use strict';
+
+if (window.AgyAnimeWallpaper && window.AgyAnimeWallpaper.__installed) return;
+
+var doc = window.document;
+var STORAGE_KEY = 'agy_anime_wallpaper_v1';
+var MEDIA_DB = 'agy_anime_wallpaper_media_v1';
+var PRESETS = [
+  { id: 'sakura_night', name: 'Sakura night', detail: 'Moonlight, petals & fireflies', glyph: '桜' },
+  { id: 'cyber_tokyo', name: 'Cyber Tokyo', detail: 'Neon rain over a sleeping city', glyph: '雨' },
+  { id: 'shinkai_sky', name: 'Shinkai sky', detail: 'Twilight clouds & a passing comet', glyph: '空' }
+];
+var DEFAULTS = {
+  enabled: false, preset: 'sakura_night', source: 'preset',
+  opacity: 0.9, dim: 0.28, blur: 0, speed: 1,
+  glass: true, floatingButton: true, buttonPosition: null, media: null
+};
+
+function isPreset(id) {
+  return PRESETS.some(function (preset) { return preset.id === id; });
+}
+function clamp(value, min, max) { return Math.min(max, Math.max(min, value)); }
+function numberOption(value, fallback, min, max) {
+  return typeof value === 'number' && isFinite(value) ? clamp(value, min, max) : fallback;
+}
+function copySettings(value) { return JSON.parse(JSON.stringify(value)); }
+function sanitizeSettings(input) {
+  var s = input && typeof input === 'object' ? input : {};
+  var result = copySettings(DEFAULTS);
+  ['enabled', 'glass', 'floatingButton'].forEach(function (key) {
+    if (typeof s[key] === 'boolean') result[key] = s[key];
+  });
+  if (isPreset(s.preset)) result.preset = s.preset;
+  result.opacity = numberOption(s.opacity, result.opacity, 0.1, 1);
+  result.dim = numberOption(s.dim, result.dim, 0, 0.85);
+  result.blur = numberOption(s.blur, result.blur, 0, 16);
+  result.speed = numberOption(s.speed, result.speed, 0.2, 2);
+  if (s.buttonPosition && typeof s.buttonPosition.x === 'number' && typeof s.buttonPosition.y === 'number') {
+    result.buttonPosition = {
+      x: numberOption(s.buttonPosition.x, 1, 0, 1),
+      y: numberOption(s.buttonPosition.y, 0.8, 0, 1)
+    };
+  }
+  if ((s.source === 'file' || s.source === 'url') && s.media && typeof s.media === 'object') {
+    var meta = s.media;
+    var url = '';
+    if (s.source === 'url') {
+      try { url = validateMediaUrl(meta.url); } catch (e) { return result; }
+    }
+    result.source = s.source;
+    result.media = {
+      name: typeof meta.name === 'string' ? meta.name.slice(0, 180) : 'Custom anime media',
+      kind: meta.kind === 'video' ? 'video' : 'image',
+      type: typeof meta.type === 'string' ? meta.type.slice(0, 80) : '',
+      url: url,
+      updated: numberOption(meta.updated, 0, 0, Number.MAX_SAFE_INTEGER)
+    };
+  }
+  return result;
+}
+function readSettings() {
+  try { return sanitizeSettings(JSON.parse(window.localStorage.getItem(STORAGE_KEY))); }
+  catch (e) { return copySettings(DEFAULTS); }
+}
+
+var settings = readSettings();
+var state = {
+  installed: false, destroyed: false, suspended: false, reducedMotion: false,
+  stage: null, visual: null, canvas: null, context: null, mediaHost: null,
+  scene: null, sceneId: '', media: null, pendingMedia: null, mediaRequest: 0,
+  raf: 0, lastFrame: 0, time: 0, frames: 0, width: 0, height: 0, dpr: 1,
+  averageDrawMs: 0, slowFrames: 0, quality: 1,
+  saveTimer: 0, resizeTimer: 0, disposers: [],
+  panel: null, panelOpen: false, fab: null, returnFocus: null,
+  appRoot: null, rootWasInert: false, status: '', statusError: false,
+  playbackBlocked: false, db: null, dbPromise: null, suppressClick: false
+};
+
+function listen(target, type, handler, options) {
+  target.addEventListener(type, handler, options);
+  state.disposers.push(function () { target.removeEventListener(type, handler, options); });
+}
+function setStatus(message, error) {
+  state.status = message || '';
+  state.statusError = !!error;
+  if (state.panel) updatePanelStatus();
+}
+function persistSettings(immediate) {
+  window.clearTimeout(state.saveTimer);
+  state.saveTimer = 0;
+  function write() {
+    state.saveTimer = 0;
+    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); }
+    catch (e) { setStatus('Settings cannot be saved in this WebView. Check storage permissions.', true); }
+  }
+  if (immediate) write();
+  else state.saveTimer = window.setTimeout(write, 160);
+}
+function announceChange(immediate) {
+  persistSettings(immediate);
+  syncPanel();
+  try {
+    window.dispatchEvent(new CustomEvent('agy-anime-wallpaper-change', { detail: copySettings(settings) }));
+  } catch (e) { /* Very old WebViews can omit CustomEvent. */ }
+}
+function abortError() {
+  var error = new Error('A newer wallpaper selection replaced this request.');
+  error.name = 'AbortError';
+  return error;
+}
+function cancelPendingMedia() {
+  state.mediaRequest++;
+  if (state.pendingMedia) state.pendingMedia();
+  state.pendingMedia = null; state.restoringKey = '';
+}
+
+/** Offline Canvas2D scenes. Gradients, city geometry and soft sprites are cached. */
+function makeSurface(width, height, ratio, paint) {
+  var canvas = doc.createElement('canvas');
+  canvas.width = Math.max(1, Math.ceil(width * ratio));
+  canvas.height = Math.max(1, Math.ceil(height * ratio));
+  var context = canvas.getContext('2d');
+  if (!context) return null;
+  context.scale(ratio, ratio);
+  if (paint) paint(context, width, height);
+  return canvas;
+}
+function randomBetween(min, max) { return min + Math.random() * (max - min); }
+function glowSprite(color, size, ratio) {
+  return makeSurface(size, size, ratio, function (c) {
+    var r = size / 2;
+    var gradient = c.createRadialGradient(r, r, 0, r, r, r);
+    gradient.addColorStop(0, color);
+    gradient.addColorStop(0.18, color);
+    gradient.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = gradient; c.fillRect(0, 0, size, size);
+  });
+}
+function fillSky(c, width, height, stops) {
+  var gradient = c.createLinearGradient(0, 0, width * 0.25, height);
+  stops.forEach(function (stop) { gradient.addColorStop(stop[0], stop[1]); });
+  c.fillStyle = gradient; c.fillRect(0, 0, width, height);
+}
+function paintMoon(c, width, height) {
+  var x = width * 0.76, y = height * 0.2, r = Math.min(width * 0.09, height * 0.055, 50);
+  var halo = c.createRadialGradient(x, y, r * 0.5, x, y, r * 4);
+  halo.addColorStop(0, 'rgba(215,225,255,0.32)'); halo.addColorStop(1, 'rgba(144,168,255,0)');
+  c.fillStyle = halo; c.fillRect(x - r * 4, y - r * 4, r * 8, r * 8);
+  var moon = c.createRadialGradient(x - r * 0.3, y - r * 0.4, 0, x, y, r);
+  moon.addColorStop(0, '#ffffef'); moon.addColorStop(0.8, '#e0e4f8'); moon.addColorStop(1, '#b9c4ed');
+  c.fillStyle = moon; c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+  c.fillStyle = 'rgba(139,154,198,0.15)';
+  [[0.3, 0.2, 0.18], [-0.25, 0.3, 0.24], [0.1, -0.35, 0.15]].forEach(function (spot) {
+    c.beginPath(); c.arc(x + r * spot[0], y + r * spot[1], r * spot[2], 0, Math.PI * 2); c.fill();
+  });
+}
+function paintSakuraBranches(c, width, height) {
+  c.save(); c.translate(0, height * 0.83);
+  c.strokeStyle = '#13172c'; c.lineCap = 'round';
+  var branches = [
+    [0, height * 0.15, width * 0.07, -height * 0.14, width * 0.28, -height * 0.22, 14],
+    [width * 0.09, -height * 0.03, width * 0.12, -height * 0.25, width * 0.21, -height * 0.29, 7],
+    [width * 0.15, -height * 0.14, width * 0.29, -height * 0.12, width * 0.4, -height * 0.19, 5]
+  ];
+  branches.forEach(function (b) {
+    c.lineWidth = b[6]; c.beginPath(); c.moveTo(b[0], b[1]); c.quadraticCurveTo(b[2], b[3], b[4], b[5]); c.stroke();
+  });
+  for (var i = 0; i < 42; i++) {
+    var x = randomBetween(width * 0.12, width * 0.4), y = -height * randomBetween(0.15, 0.31);
+    c.fillStyle = i % 3 ? 'rgba(226,141,189,0.23)' : 'rgba(248,180,208,0.38)';
+    c.beginPath(); c.arc(x, y, randomBetween(2, 5), 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
+}
+function paintCity(c, width, height) {
+  var colors = ['#e354ae', '#59dae6', '#7f6be6'];
+  for (var layer = 0; layer < 3; layer++) {
+    var x = -15;
+    while (x < width) {
+      var w = randomBetween(22, 66), h = randomBetween(height * 0.09, height * (0.31 + layer * 0.08));
+      var y = height - h;
+      c.fillStyle = ['#19172f', '#11132a', '#0b1023'][layer]; c.fillRect(x, y, w, h);
+      if (layer > 0) {
+        c.fillStyle = colors[Math.floor(Math.random() * colors.length)];
+        c.globalAlpha = 0.55; c.fillRect(x + w - 3, y + 7, 1.5, h * 0.6);
+        for (var wy = y + 12; wy < height; wy += 13) {
+          for (var wx = x + 7; wx < x + w - 5; wx += 9) {
+            if (Math.random() > 0.6) { c.globalAlpha = randomBetween(0.1, 0.45); c.fillRect(wx, wy, 3, 5); }
+          }
+        }
+        if (Math.random() > 0.6) {
+          c.globalAlpha = 0.6; c.fillRect(x + 5, y + 18, Math.min(w - 10, 16), 35);
+          c.fillStyle = '#151229'; c.globalAlpha = 0.9;
+          c.fillRect(x + 8, y + 23, 8, 2); c.fillRect(x + 10, y + 28, 2, 17);
+        }
+      }
+      c.globalAlpha = 1; x += w + randomBetween(2, 10);
+    }
+  }
+  var haze = c.createLinearGradient(0, height * 0.7, 0, height);
+  haze.addColorStop(0, 'rgba(53,20,90,0)'); haze.addColorStop(1, 'rgba(93,39,125,0.35)');
+  c.fillStyle = haze; c.fillRect(0, height * 0.7, width, height * 0.3);
+}
+function paintHills(c, width, height) {
+  for (var layer = 0; layer < 3; layer++) {
+    c.fillStyle = ['#3d3b73', '#252c56', '#141e3b'][layer];
+    c.beginPath(); c.moveTo(0, height);
+    c.lineTo(0, height * (0.86 + layer * 0.04));
+    c.bezierCurveTo(width * 0.2, height * (0.8 + layer * 0.05), width * 0.5, height * (0.97 - layer * 0.025), width, height * (0.83 + layer * 0.05));
+    c.lineTo(width, height); c.closePath(); c.fill();
+  }
+}
+function makeCloud(ratio) {
+  return makeSurface(520, 165, ratio, function (c) {
+    var body = c.createLinearGradient(0, 30, 0, 155);
+    body.addColorStop(0, 'rgba(255,219,231,0.52)');
+    body.addColorStop(0.45, 'rgba(211,184,226,0.32)');
+    body.addColorStop(1, 'rgba(111,127,186,0.01)');
+    c.fillStyle = body;
+    c.beginPath(); c.moveTo(12, 116);
+    c.bezierCurveTo(37, 96, 67, 104, 82, 83);
+    c.bezierCurveTo(89, 51, 125, 49, 142, 67);
+    c.bezierCurveTo(164, 26, 210, 32, 229, 66);
+    c.bezierCurveTo(254, 48, 282, 63, 293, 87);
+    c.bezierCurveTo(325, 49, 368, 65, 380, 92);
+    c.bezierCurveTo(418, 77, 444, 94, 465, 109);
+    c.bezierCurveTo(479, 108, 494, 112, 510, 121);
+    c.bezierCurveTo(386, 149, 123, 155, 12, 116); c.fill();
+    for (var i = 0; i < 12; i++) {
+      var x = 45 + i * 39, y = 85 + Math.sin(i * 1.7) * 17, r = randomBetween(35, 65);
+      var g = c.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, 'rgba(249,203,221,0.18)');
+      g.addColorStop(0.58, 'rgba(214,177,218,0.12)');
+      g.addColorStop(1, 'rgba(159,137,209,0)');
+      c.fillStyle = g; c.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+  });
+}
+function createScene(id, width, height, dpr, quality) {
+  var smallRatio = Math.min(dpr, 2);
+  var density = clamp(width * height / 420000, 0.55, 1.7) * quality;
+  var background = makeSurface(width, height, dpr, function (c) {
+    if (id === 'cyber_tokyo') {
+      fillSky(c, width, height, [[0, '#090d23'], [0.45, '#231336'], [1, '#09223b']]);
+      var neon = glowSprite('rgba(173,52,172,0.5)', 256, 1);
+      c.drawImage(neon, width * 0.15 - 120, height * 0.48, width * 0.85, height * 0.5);
+      paintCity(c, width, height);
+    } else if (id === 'shinkai_sky') {
+      fillSky(c, width, height, [[0, '#07112f'], [0.35, '#303b7e'], [0.66, '#a666a1'], [0.87, '#f0a28e'], [1, '#f7ca9d']]);
+      paintHills(c, width, height);
+    } else {
+      fillSky(c, width, height, [[0, '#080e27'], [0.45, '#182044'], [0.8, '#332544'], [1, '#111d31']]);
+      paintMoon(c, width, height);
+      paintHills(c, width, height);
+      paintSakuraBranches(c, width, height);
+    }
+  });
+  var stars = [], petals = [], fireflies = [], rain = [], bokeh = [], clouds = [];
+  var i;
+  if (id !== 'cyber_tokyo') {
+    for (i = 0; i < Math.round(95 * density); i++) stars.push({
+      x: Math.random() * width, y: Math.random() * height * 0.7,
+      radius: randomBetween(0.35, 1.15), phase: Math.random() * 7, speed: randomBetween(0.4, 1.2)
+    });
+  }
+  var petalSprite = makeSurface(22, 26, smallRatio, function (c) {
+    var g = c.createLinearGradient(0, 0, 20, 26);
+    g.addColorStop(0, '#fff1f5'); g.addColorStop(0.55, '#f4acc8'); g.addColorStop(1, '#cf6eab');
+    c.fillStyle = g; c.beginPath(); c.moveTo(11, 25);
+    c.bezierCurveTo(-8, 12, 4, -7, 11, 5); c.bezierCurveTo(21, -6, 30, 12, 11, 25); c.fill();
+    c.strokeStyle = 'rgba(255,230,239,0.45)'; c.lineWidth = 0.7;
+    c.beginPath(); c.moveTo(11, 23); c.quadraticCurveTo(14, 13, 11, 6); c.stroke();
+  });
+  var fireflySprite = glowSprite('rgba(210,255,169,0.9)', 32, smallRatio);
+  var bokehSprites = ['rgba(244,72,185,0.52)', 'rgba(76,221,236,0.48)', 'rgba(154,111,247,0.52)'].map(function (color) {
+    return glowSprite(color, 96, smallRatio);
+  });
+  if (id === 'sakura_night') {
+    for (i = 0; i < Math.round(54 * density); i++) petals.push({
+      x: randomBetween(-30, width + 30), y: Math.random() * height,
+      depth: randomBetween(0.3, 1), rotation: Math.random() * 7,
+      spin: randomBetween(-0.8, 0.8), phase: Math.random() * 7
+    });
+    for (i = 0; i < Math.round(19 * density); i++) fireflies.push({
+      x: Math.random() * width, y: height * randomBetween(0.48, 0.98),
+      phase: Math.random() * 7, size: randomBetween(8, 20)
+    });
+  }
+  if (id === 'cyber_tokyo') {
+    for (i = 0; i < Math.round(135 * density); i++) rain.push({
+      x: Math.random() * width, y: Math.random() * height, z: randomBetween(0.3, 1), color: i % 3
+    });
+    for (i = 0; i < Math.round(18 * density); i++) bokeh.push({
+      x: Math.random() * width, y: height * randomBetween(0.4, 1.03),
+      size: randomBetween(32, 120), phase: Math.random() * 7, color: i % 3
+    });
+  }
+  var cloudSprite = id === 'shinkai_sky' ? makeCloud(smallRatio) : null;
+  if (cloudSprite) {
+    for (i = 0; i < 6; i++) clouds.push({
+      x: width * (i / 4 - 0.35), y: height * randomBetween(0.23, 0.69),
+      width: width * randomBetween(0.7, 1.35), speed: randomBetween(3, 9), alpha: randomBetween(0.5, 0.95)
+    });
+  }
+  var streak = makeSurface(240, 16, smallRatio, function (c) {
+    var g = c.createLinearGradient(0, 0, 240, 0);
+    g.addColorStop(0, 'rgba(131,186,255,0)'); g.addColorStop(0.75, 'rgba(148,207,255,0.4)'); g.addColorStop(1, '#f1f6ff');
+    c.fillStyle = g; c.beginPath(); c.moveTo(0, 8); c.lineTo(237, 5.8); c.lineTo(240, 8); c.lineTo(237, 10.2); c.closePath(); c.fill();
+  });
+  var meteor = null, untilMeteor = id === 'shinkai_sky' ? 3 : randomBetween(7, 15);
+  function drawMeteor(c, dt) {
+    untilMeteor -= dt;
+    if (!meteor && untilMeteor <= 0) {
+      meteor = { x: width * randomBetween(0.1, 0.65), y: -25, life: 0, duration: id === 'shinkai_sky' ? 3.6 : 1.2 };
+      untilMeteor = randomBetween(11, 24);
+    }
+    if (!meteor) return;
+    meteor.life += dt;
+    meteor.x += dt * (id === 'shinkai_sky' ? 105 : 310);
+    meteor.y += dt * (id === 'shinkai_sky' ? 61 : 180);
+    c.save(); c.translate(meteor.x, meteor.y); c.rotate(0.53);
+    c.globalAlpha = Math.max(0, Math.min(1, meteor.life * 3, (meteor.duration - meteor.life) * 2));
+    var length = id === 'shinkai_sky' ? 205 : 105;
+    c.drawImage(streak, -length, -5, length, 10); c.restore();
+    if (meteor.life > meteor.duration) meteor = null;
+  }
+  return {
+    render: function (c, time, dt) {
+      c.globalAlpha = 1; c.drawImage(background, 0, 0, width, height);
+      stars.forEach(function (star) {
+        c.globalAlpha = 0.25 + (Math.sin(time * star.speed + star.phase) + 1) * 0.3;
+        c.fillStyle = '#e1eaff'; c.fillRect(star.x, star.y, star.radius, star.radius);
+      });
+      clouds.forEach(function (cloud) {
+        cloud.x += dt * cloud.speed;
+        if (cloud.x > width + 20) cloud.x = -cloud.width;
+        c.globalAlpha = cloud.alpha;
+        c.drawImage(cloudSprite, cloud.x, cloud.y, cloud.width, cloud.width * 0.28);
+      });
+      if (id !== 'cyber_tokyo') drawMeteor(c, dt);
+      petals.forEach(function (p) {
+        p.x += dt * (12 + p.depth * 19 + Math.sin(time * 0.42 + p.phase) * 13);
+        p.y += dt * (12 + p.depth * 24); p.rotation += dt * p.spin;
+        if (p.y > height + 25) { p.y = -25; p.x = randomBetween(-width * 0.15, width); }
+        if (p.x > width + 35) p.x = -30;
+        var size = 6 + p.depth * 13;
+        c.save(); c.translate(p.x, p.y); c.rotate(p.rotation);
+        c.scale(0.23 + Math.abs(Math.cos(time * 0.7 + p.phase)) * 0.77, 1);
+        c.globalAlpha = 0.35 + p.depth * 0.6;
+        c.drawImage(petalSprite, -size / 2, -size / 2, size, size * 1.18); c.restore();
+      });
+      fireflies.forEach(function (fly) {
+        c.globalAlpha = 0.1 + Math.pow((Math.sin(time * 1.2 + fly.phase) + 1) / 2, 2) * 0.8;
+        c.drawImage(fireflySprite, fly.x + Math.sin(time * 0.4 + fly.phase) * 18, fly.y + Math.cos(time * 0.27 + fly.phase) * 12, fly.size, fly.size);
+      });
+      bokeh.forEach(function (b) {
+        c.globalAlpha = 0.45 + Math.sin(time * 0.35 + b.phase) * 0.15;
+        c.drawImage(bokehSprites[b.color], b.x - b.size / 2 + Math.sin(time * 0.1 + b.phase) * 10, b.y - b.size / 2, b.size, b.size);
+      });
+      var rainColors = ['#e993cf', '#82e6f2', '#ad9be5'];
+      for (var color = 0; color < 3; color++) {
+        c.strokeStyle = rainColors[color]; c.lineWidth = 0.85; c.beginPath();
+        rain.forEach(function (drop) {
+          if (drop.color !== color) return;
+          drop.y += dt * (260 + drop.z * 420); drop.x -= dt * (65 + drop.z * 110);
+          if (drop.y > height + 30) { drop.y = -30; drop.x = randomBetween(0, width + 100); }
+          if (drop.x < -30) drop.x = width + 30;
+          var length = 7 + drop.z * 21;
+          c.moveTo(drop.x, drop.y); c.lineTo(drop.x - length * 0.26, drop.y + length);
+        });
+        c.globalAlpha = 0.32; c.stroke();
+      }
+      c.globalAlpha = 1;
+    },
+    dispose: function () {
+      [background, petalSprite, fireflySprite, cloudSprite, streak].concat(bokehSprites).forEach(function (surface) {
+        if (surface) { surface.width = 1; surface.height = 1; }
+      });
+      stars.length = petals.length = fireflies.length = rain.length = bokeh.length = clouds.length = 0;
+    }
+  };
+}
+
+/** Local Blob persistence and native image/video playback. Never persist ObjectURLs. */
+var mediaWrites = Promise.resolve();
+
+function validateMediaUrl(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 4096) throw new Error('Enter a direct image or video URL (http or https).');
+  var url;
+  try { url = new URL(value.trim()); } catch (e) { throw new Error('Enter a complete http or https URL.'); }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Only http and https media URLs are allowed.');
+  if (url.username || url.password) throw new Error('Media URLs cannot contain a username or password.');
+  return url.href;
+}
+function mediaKind(name, type) {
+  var mime = (type || '').toLowerCase().split(';')[0];
+  if (mime) {
+    if (/^image\/(png|jpeg|webp|gif)$/.test(mime)) return 'image';
+    if (/^video\/(mp4|webm)$/.test(mime)) return 'video';
+    throw new Error('Choose PNG, JPG, WebP, GIF, MP4 or WebM media.');
+  }
+  if (/\.(mp4|webm)$/i.test(name)) return 'video';
+  if (/\.(png|jpe?g|webp|gif)$/i.test(name)) return 'image';
+  throw new Error('Choose PNG, JPG, WebP, GIF, MP4 or WebM media.');
+}
+function openMediaDB() {
+  if (state.db) return Promise.resolve(state.db);
+  if (state.dbPromise) return state.dbPromise;
+  state.dbPromise = new Promise(function (resolve, reject) {
+    if (!window.indexedDB) { reject(new Error('IndexedDB is unavailable. Use a direct URL, or enable WebView storage.')); return; }
+    var done = false, request;
+    var timer = window.setTimeout(function () { fail(new Error('Media storage is blocked. Close other app tabs and try again.')); }, 6000);
+    function fail(error) {
+      if (done) return;
+      done = true; window.clearTimeout(timer); state.dbPromise = null; reject(error);
+    }
+    try { request = window.indexedDB.open(MEDIA_DB, 1); }
+    catch (error) { fail(error); return; }
+    request.onupgradeneeded = function () {
+      if (!request.result.objectStoreNames.contains('files')) request.result.createObjectStore('files');
+    };
+    request.onerror = function () { fail(new Error('Could not open media storage. Check WebView storage permissions.')); };
+    request.onsuccess = function () {
+      var db = request.result;
+      if (done || state.destroyed) { db.close(); if (!done) fail(abortError()); return; }
+      done = true; window.clearTimeout(timer); state.db = db;
+      db.onversionchange = function () { db.close(); state.db = null; state.dbPromise = null; };
+      resolve(db);
+    };
+  });
+  // Reset even when indexedDB is missing or opening throws synchronously.
+  state.dbPromise = state.dbPromise.catch(function (error) { state.dbPromise = null; throw error; });
+  return state.dbPromise;
+}
+function mediaDBAction(action, value) {
+  return openMediaDB().then(function (db) {
+    if (state.destroyed) throw abortError();
+    return new Promise(function (resolve, reject) {
+      var tx, result;
+      try {
+        tx = db.transaction('files', action === 'get' ? 'readonly' : 'readwrite');
+        var store = tx.objectStore('files');
+        var request = action === 'put' ? store.put(value, 'active') : (action === 'delete' ? store.delete('active') : store.get('active'));
+        request.onsuccess = function () { result = request.result; };
+        tx.oncomplete = function () { resolve(result); };
+        tx.onerror = tx.onabort = function () {
+          reject(new Error('Media could not be saved/read. Free some storage, or choose a smaller file.'));
+        };
+      } catch (error) { reject(error); }
+    });
+  });
+}
+function queueMediaWrite(action, value, token) {
+  var operation = mediaWrites.catch(function () {}).then(function () {
+    if (token !== state.mediaRequest || state.destroyed) throw abortError();
+    return mediaDBAction(action, value);
+  });
+  mediaWrites = operation;
+  return operation;
+}
+function disposeMedia(record) {
+  if (!record) return;
+  record.disposed = true;
+  if (record.element) {
+    record.element.onload = record.element.onerror = null;
+    if (record.kind === 'video') record.element.pause();
+    record.element.removeAttribute('src');
+    if (record.kind === 'video') record.element.load();
+    if (record.element.parentNode) record.element.parentNode.removeChild(record.element);
+  }
+  if (record.frozenCanvas) {
+    if (record.frozenCanvas.parentNode) record.frozenCanvas.parentNode.removeChild(record.frozenCanvas);
+    record.frozenCanvas.width = record.frozenCanvas.height = 1;
+  }
+  if (record.objectUrl) URL.revokeObjectURL(record.url);
+}
+function releaseActiveMedia() {
+  disposeMedia(state.media); state.media = null; state.playbackBlocked = false;
+}
+function loadMedia(url, kind, objectUrl, token) {
+  return new Promise(function (resolve, reject) {
+    var element = doc.createElement(kind === 'video' ? 'video' : 'img');
+    var record = { element: element, kind: kind, url: url, objectUrl: objectUrl, frozen: false, frozenCanvas: null, disposed: false };
+    var settled = false;
+    var readyEvent = kind === 'video' ? 'loadeddata' : 'load';
+    var timer = window.setTimeout(function () { finish(new Error('Media did not load. Check its URL, format and connection.')); }, 20000);
+    function cleanup() {
+      window.clearTimeout(timer);
+      element.removeEventListener(readyEvent, loaded); element.removeEventListener('error', failed);
+      if (state.pendingMedia === cancel) state.pendingMedia = null;
+    }
+    function finish(error) {
+      if (settled) return;
+      settled = true; cleanup();
+      if (!error && (token !== state.mediaRequest || state.destroyed)) error = abortError();
+      if (error) { disposeMedia(record); reject(error); }
+      else resolve(record);
+    }
+    function loaded() { finish(); }
+    function failed() { finish(new Error('This media cannot be decoded. Try another file or a direct media URL.')); }
+    function cancel() { finish(abortError()); }
+    state.pendingMedia = cancel;
+    element.className = 'agy-anime-media-element';
+    element.setAttribute('aria-hidden', 'true');
+    element.setAttribute('referrerpolicy', 'no-referrer');
+    if (kind === 'video') {
+      element.muted = true; element.defaultMuted = true; element.loop = true;
+      element.playsInline = true; element.preload = 'auto'; element.disablePictureInPicture = true;
+      element.setAttribute('playsinline', ''); element.setAttribute('muted', '');
+      element.setAttribute('disableRemotePlayback', '');
+    } else { element.alt = ''; element.draggable = false; element.decoding = 'async'; }
+    element.addEventListener(readyEvent, loaded); element.addEventListener('error', failed);
+    element.src = url;
+    if (kind === 'video') element.load();
+  });
+}
+function selectionKey() { return settings.source + ':' + JSON.stringify(settings.media); }
+function mountMedia(record) {
+  releaseActiveMedia();
+  record.key = selectionKey(); state.media = record; state.restoringKey = '';
+  if (state.mediaHost) state.mediaHost.appendChild(record.element);
+  record.element.onerror = function () {
+    if (state.media !== record || record.disposed || (record.kind === 'image' && !record.element.getAttribute('src'))) return;
+    setStatus('Media playback failed. Showing your offline scene instead.', true);
+    state.failedMediaKey = record.key; releaseActiveMedia(); applySettings();
+  };
+}
+function freezeImage(record) {
+  if (record.frozen || !record.element.naturalWidth || !state.width || !state.mediaHost) return;
+  var w = state.width, h = state.height;
+  var snapshot = record.frozenCanvas || makeSurface(w, h, state.dpr);
+  if (!snapshot) return;
+  if (snapshot.width !== Math.ceil(w * state.dpr) || snapshot.height !== Math.ceil(h * state.dpr)) {
+    snapshot.width = Math.ceil(w * state.dpr); snapshot.height = Math.ceil(h * state.dpr);
+  }
+  // Never read pixels or export this canvas; cross-origin images may taint it.
+  var c = snapshot.getContext('2d');
+  c.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+  c.clearRect(0, 0, w, h);
+  var scale = Math.max(w / record.element.naturalWidth, h / record.element.naturalHeight);
+  var iw = record.element.naturalWidth * scale, ih = record.element.naturalHeight * scale;
+  try { c.drawImage(record.element, (w - iw) / 2, (h - ih) / 2, iw, ih); }
+  catch (e) { return; }
+  snapshot.className = 'agy-anime-media-element'; snapshot.hidden = false;
+  if (!snapshot.parentNode) state.mediaHost.appendChild(snapshot);
+  record.frozenCanvas = snapshot; record.frozen = true;
+  record.element.hidden = true; record.element.removeAttribute('src');
+}
+function syncMediaPlayback() {
+  var record = state.media;
+  if (!record || record.disposed) return;
+  var paused = !settings.enabled || doc.hidden || state.suspended || state.reducedMotion;
+  if (record.kind === 'video') {
+    record.element.playbackRate = settings.speed;
+    if (paused) { record.element.pause(); return; }
+    var attempt = record.element.play();
+    if (attempt && attempt.then) attempt.then(function () {
+      if (state.media !== record) return;
+      state.playbackBlocked = false;
+      // A visibility event may have arrived before play() settled.
+      if (!settings.enabled || doc.hidden || state.suspended || state.reducedMotion) record.element.pause();
+      updatePanelStatus();
+    }).catch(function () {
+      if (state.media === record && !doc.hidden && settings.enabled && !state.suspended && !state.reducedMotion) {
+        state.playbackBlocked = true; updatePanelStatus();
+      }
+    });
+  } else if (paused) freezeImage(record);
+  else if (record.frozen) {
+    record.frozen = false;
+    record.element.onload = function () {
+      if (state.media !== record || record.disposed) return;
+      record.element.hidden = false;
+      if (record.frozenCanvas) record.frozenCanvas.hidden = true;
+      if (doc.hidden || state.suspended || state.reducedMotion) freezeImage(record);
+    };
+    record.element.src = record.url;
+  }
+}
+function setMediaFile(file) {
+  if (state.destroyed) return Promise.reject(abortError());
+  var kind;
+  try {
+    if (!(file instanceof Blob) || !file.size) throw new Error('Choose a non-empty image or video file.');
+    if (file.size > 100 * 1024 * 1024) throw new Error('Choose a file smaller than 100 MB to protect WebView storage.');
+    kind = mediaKind(file.name || '', file.type);
+  } catch (error) { return Promise.reject(error); }
+  cancelPendingMedia();
+  var token = state.mediaRequest;
+  var record;
+  return loadMedia(URL.createObjectURL(file), kind, true, token).then(function (loaded) {
+    record = loaded;
+    return queueMediaWrite('put', { blob: file, name: (file.name || 'Anime media').slice(0, 180), kind: kind, type: file.type }, token);
+  }).then(function () {
+    if (token !== state.mediaRequest || state.destroyed) throw abortError();
+    settings.source = 'file'; settings.enabled = true;
+    settings.media = { name: (file.name || 'Anime media').slice(0, 180), kind: kind, type: file.type, url: '', updated: Date.now() };
+    state.failedMediaKey = ''; mountMedia(record); record = null;
+    setStatus('Saved on this device. Your media will be here after reload.');
+    applySettings(); announceChange(true); return copySettings(settings);
+  }).catch(function (error) { if (record) disposeMedia(record); throw error; });
+}
+function setMediaUrl(value, requestedKind) {
+  if (state.destroyed) return Promise.reject(abortError());
+  var url, kind;
+  try {
+    url = validateMediaUrl(value);
+    kind = requestedKind === 'video' || requestedKind === 'image' ? requestedKind : (/\.(mp4|webm)$/i.test(new URL(url).pathname) ? 'video' : 'image');
+  } catch (error) { return Promise.reject(error); }
+  cancelPendingMedia();
+  var token = state.mediaRequest;
+  return loadMedia(url, kind, false, token).then(function (record) {
+    if (token !== state.mediaRequest || state.destroyed) { disposeMedia(record); throw abortError(); }
+    settings.source = 'url'; settings.enabled = true;
+    settings.media = { name: 'Online ' + (kind === 'video' ? 'video' : 'image'), kind: kind, type: '', url: url, updated: Date.now() };
+    state.failedMediaKey = ''; mountMedia(record);
+    setStatus('URL saved. Online media still needs a connection; local files work offline.');
+    applySettings(); announceChange(true); return copySettings(settings);
+  });
+}
+function restoreMedia() {
+  var key = selectionKey();
+  if (state.restoringKey === key || state.failedMediaKey === key || !settings.media || !settings.enabled || doc.hidden || state.suspended) return;
+  cancelPendingMedia(); state.restoringKey = key;
+  var token = state.mediaRequest, meta = copySettings(settings.media), source = settings.source;
+  var operation = source === 'file' ? mediaDBAction('get') : Promise.resolve(null);
+  operation.then(function (saved) {
+    if (token !== state.mediaRequest || state.destroyed) throw abortError();
+    if (source === 'file') {
+      if (!saved || !(saved.blob instanceof Blob)) throw new Error('Saved media is missing. Please choose the file again.');
+      return loadMedia(URL.createObjectURL(saved.blob), mediaKind(saved.name || meta.name, saved.blob.type), true, token);
+    }
+    return loadMedia(validateMediaUrl(meta.url), meta.kind, false, token);
+  }).then(function (record) {
+    if (token !== state.mediaRequest || state.destroyed) { disposeMedia(record); throw abortError(); }
+    mountMedia(record); applySettings();
+  }).catch(function (error) {
+    if (token !== state.mediaRequest || state.destroyed || error.name === 'AbortError') return;
+    state.restoringKey = ''; state.failedMediaKey = key;
+    setStatus(error.message + ' Showing the offline scene instead.', true);
+    applySettings();
+  });
+}
+function clearSavedMedia() {
+  setPreset(settings.preset);
+  settings.media = null; announceChange(true);
+  var token = state.mediaRequest;
+  return queueMediaWrite('delete', null, token).then(function () {
+    setStatus('Local media removed from this device.'); return true;
+  });
+}
+
+/** Wibu Studio: a focus-managed, touch-friendly drawer; no external UI assets. */
+function positionFloatingButton() {
+  if (!state.fab) return;
+  state.fab.hidden = !settings.floatingButton;
+  var p = settings.buttonPosition;
+  if (!p) return;
+  var size = 46, margin = 12;
+  var w = Math.max(size + margin * 2, window.innerWidth || 412);
+  var h = Math.max(size + margin * 2, window.innerHeight || 800);
+  state.fab.style.left = (margin + p.x * (w - size - margin * 2)) + 'px';
+  state.fab.style.top = (margin + p.y * (h - size - margin * 2)) + 'px';
+  state.fab.style.right = 'auto'; state.fab.style.bottom = 'auto';
+}
+function createFloatingButton() {
+  var button = doc.createElement('button');
+  button.id = 'agy-anime-fab'; button.type = 'button'; button.className = 'agy-anime-fab';
+  button.textContent = '✿'; button.title = 'Wibu Studio · drag to move';
+  button.setAttribute('aria-label', 'Open Wibu Studio wallpaper settings');
+  button.setAttribute('aria-haspopup', 'dialog'); button.setAttribute('aria-controls', 'agy-anime-panel');
+  doc.body.appendChild(button); state.fab = button; positionFloatingButton();
+  var drag = null;
+  listen(button, 'pointerdown', function (event) {
+    if (event.button !== 0) return;
+    var rect = button.getBoundingClientRect();
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top, moved: false };
+    state.suppressClick = false;
+    try { button.setPointerCapture(event.pointerId); } catch (e) { /* Keyboard activation has no capture. */ }
+  });
+  listen(button, 'pointermove', function (event) {
+    if (!drag || drag.id !== event.pointerId) return;
+    var dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 7) return;
+    drag.moved = true; state.suppressClick = true; event.preventDefault();
+    var maxX = Math.max(1, window.innerWidth - 70), maxY = Math.max(1, window.innerHeight - 70);
+    settings.buttonPosition = { x: clamp((drag.left + dx - 12) / maxX, 0, 1), y: clamp((drag.top + dy - 12) / maxY, 0, 1) };
+    positionFloatingButton();
+  });
+  function endDrag(event) {
+    if (!drag || drag.id !== event.pointerId) return;
+    var moved = drag.moved; drag = null;
+    if (moved) persistSettings(true);
+    try { button.releasePointerCapture(event.pointerId); } catch (e) { /* Capture may already be gone. */ }
+  }
+  listen(button, 'pointerup', endDrag); listen(button, 'pointercancel', endDrag);
+  listen(button, 'click', function (event) {
+    if (state.suppressClick && event.detail !== 0) { state.suppressClick = false; return; }
+    togglePanel();
+  });
+}
+function buildPanel() {
+  if (state.panel || !doc.body) return;
+  var panel = doc.createElement('div');
+  panel.id = 'agy-anime-panel'; panel.className = 'agy-anime-panel'; panel.hidden = true;
+  panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-modal', 'true');
+  panel.setAttribute('aria-labelledby', 'agy-anime-title'); panel.tabIndex = -1;
+  // Static, trusted markup only; filenames, URLs and messages always use textContent/value.
+  panel.innerHTML =
+    '<button type="button" class="agy-anime-backdrop" data-action="close" aria-label="Close Wibu Studio" tabindex="-1"></button>' +
+    '<section class="agy-anime-drawer">' +
+      '<header class="agy-anime-header"><div><h2 id="agy-anime-title">Wibu Studio <span aria-hidden="true">夜</span></h2><p>A little anime, behind your everyday.</p></div>' +
+        '<button type="button" class="agy-anime-close" data-action="close" aria-label="Close Wibu Studio">×</button></header>' +
+      '<div class="agy-anime-content">' +
+        '<label class="agy-anime-toggle agy-anime-master"><span>Live wallpaper<small>Your workspace, a different atmosphere.</small></span><input id="agy-anime-enabled" type="checkbox" role="switch"></label>' +
+        '<fieldset class="agy-anime-fieldset"><legend>Choose a world</legend><div id="agy-anime-presets" class="agy-anime-presets"></div></fieldset>' +
+        '<fieldset class="agy-anime-fieldset"><legend>Your own anime</legend>' +
+          '<button type="button" class="agy-anime-import" id="agy-anime-choose">＋ Choose from device</button>' +
+          '<input id="agy-anime-file" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.mp4,.webm,image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" hidden>' +
+          '<p class="agy-anime-hint">PNG, JPG, WebP, GIF, MP4 or WebM · up to 100 MB.<br>Local files stay on this device, including after reload.</p>' +
+          '<form id="agy-anime-url-form"><label class="agy-anime-label" for="agy-anime-url">Or use a direct media URL</label>' +
+            '<input id="agy-anime-url" class="agy-anime-url" type="url" placeholder="https://…/anime.webm" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4096" required>' +
+            '<div class="agy-anime-url-row"><label class="agy-anime-sr-only" for="agy-anime-kind">URL media type</label><select id="agy-anime-kind"><option value="auto">Detect type</option><option value="image">Image / GIF</option><option value="video">Video</option></select><button class="agy-anime-apply" type="submit">Use URL</button></div></form>' +
+          '<div class="agy-anime-current"><span id="agy-anime-media-name"></span><button type="button" id="agy-anime-clear">Remove saved media</button></div>' +
+        '</fieldset>' +
+        '<fieldset class="agy-anime-fieldset" id="agy-anime-tuning"><legend>Make room for your code</legend></fieldset>' +
+        '<label class="agy-anime-toggle"><span>Frosted chat panels<small>A subtle glass finish; code keeps its contrast.</small></span><input id="agy-anime-glass" type="checkbox" role="switch"></label>' +
+        '<label class="agy-anime-toggle"><span>Floating studio button<small>Drag it to move. The command API always works.</small></span><input id="agy-anime-floating" type="checkbox" role="switch"></label>' +
+        '<p class="agy-anime-hint">Animation speed changes scenes and videos. GIFs keep their original timing. Motion pauses in the background and follows your system’s reduced-motion setting.</p>' +
+        '<p id="agy-anime-status" class="agy-anime-status" role="status" aria-live="polite"></p>' +
+        '<button type="button" id="agy-anime-play" class="agy-anime-import" hidden>Play muted video</button>' +
+      '</div>' +
+      '<footer class="agy-anime-footer"><span aria-hidden="true">✧</span> Three worlds. No downloads. Just a little wonder.</footer>' +
+    '</section>';
+  doc.body.appendChild(panel); state.panel = panel;
+  var list = panel.querySelector('#agy-anime-presets');
+  PRESETS.forEach(function (preset) {
+    var button = doc.createElement('button'); button.type = 'button'; button.className = 'agy-anime-preset';
+    button.dataset.preset = preset.id; button.setAttribute('aria-pressed', 'false');
+    var art = doc.createElement('span'); art.className = 'agy-anime-thumb agy-anime-thumb-' + preset.id;
+    art.setAttribute('aria-hidden', 'true'); art.textContent = preset.glyph;
+    var caption = doc.createElement('span'); caption.className = 'agy-anime-preset-caption'; caption.textContent = preset.name;
+    var detail = doc.createElement('small'); detail.textContent = preset.detail;
+    button.appendChild(art); button.appendChild(caption); button.appendChild(detail); list.appendChild(button);
+    listen(button, 'click', function () { setPreset(preset.id); });
+  });
+  var tuning = panel.querySelector('#agy-anime-tuning');
+  [
+    { key: 'opacity', label: 'Wallpaper opacity', min: 0.1, max: 1, step: 0.01, format: function (n) { return Math.round(n * 100) + '%'; } },
+    { key: 'dim', label: 'Darkness overlay', min: 0, max: 0.85, step: 0.01, format: function (n) { return Math.round(n * 100) + '%'; } },
+    { key: 'blur', label: 'Background blur', min: 0, max: 16, step: 0.5, format: function (n) { return n + ' px'; } },
+    { key: 'speed', label: 'Animation speed', min: 0.2, max: 2, step: 0.1, format: function (n) { return n.toFixed(1) + '×'; } }
+  ].forEach(function (control) {
+    var label = doc.createElement('label'); label.className = 'agy-anime-range'; label.htmlFor = 'agy-anime-' + control.key;
+    var name = doc.createElement('span'); name.textContent = control.label;
+    var output = doc.createElement('output'); output.id = 'agy-anime-value-' + control.key;
+    output.setAttribute('for', 'agy-anime-' + control.key);
+    var input = doc.createElement('input'); input.type = 'range'; input.id = 'agy-anime-' + control.key;
+    input.min = control.min; input.max = control.max; input.step = control.step;
+    input.dataset.option = control.key;
+    input._agyFormat = control.format;
+    label.appendChild(name); label.appendChild(output); label.appendChild(input); tuning.appendChild(label);
+    listen(input, 'input', function () { var options = {}; options[control.key] = Number(input.value); setOptions(options); });
+    listen(input, 'change', function () { persistSettings(true); });
+  });
+  Array.prototype.forEach.call(panel.querySelectorAll('[data-action="close"]'), function (button) { listen(button, 'click', closePanel); });
+  listen(panel.querySelector('#agy-anime-enabled'), 'change', function (e) { setEnabled(e.target.checked); });
+  listen(panel.querySelector('#agy-anime-glass'), 'change', function (e) { setOptions({ glass: e.target.checked }); });
+  listen(panel.querySelector('#agy-anime-floating'), 'change', function (e) { setOptions({ floatingButton: e.target.checked }); });
+  var fileInput = panel.querySelector('#agy-anime-file');
+  listen(panel.querySelector('#agy-anime-choose'), 'click', function () { fileInput.click(); });
+  function uiOperation(operation) {
+    panel.setAttribute('aria-busy', 'true'); setStatus('Preparing your media…');
+    return operation.catch(function (error) { if (error.name !== 'AbortError') setStatus(error.message, true); }).then(function () {
+      panel.removeAttribute('aria-busy'); syncPanel();
+    });
+  }
+  listen(fileInput, 'change', function () {
+    var file = fileInput.files && fileInput.files[0]; fileInput.value = '';
+    if (file) uiOperation(setMediaFile(file));
+  });
+  listen(panel.querySelector('#agy-anime-url-form'), 'submit', function (e) {
+    e.preventDefault();
+    uiOperation(setMediaUrl(panel.querySelector('#agy-anime-url').value, panel.querySelector('#agy-anime-kind').value));
+  });
+  listen(panel.querySelector('#agy-anime-clear'), 'click', function () { uiOperation(clearSavedMedia()); });
+  listen(panel.querySelector('#agy-anime-play'), 'click', syncMediaPlayback);
+  listen(panel, 'keydown', function (event) {
+    event.stopPropagation();
+    if (event.key === 'Escape') { event.preventDefault(); closePanel(); return; }
+    if (event.key !== 'Tab') return;
+    var focusable = Array.prototype.filter.call(panel.querySelectorAll('button,input,select,a,[tabindex="0"]'), function (el) {
+      return !el.disabled && el.tabIndex >= 0 && el.getClientRects().length;
+    });
+    var first = focusable[0], last = focusable[focusable.length - 1];
+    if (!first) { event.preventDefault(); panel.focus(); return; }
+    if (event.shiftKey && (doc.activeElement === first || doc.activeElement === panel)) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && doc.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
+  syncPanel();
+}
+function updatePanelStatus() {
+  if (!state.panel) return;
+  var message = state.status;
+  if (!message) message = state.reducedMotion ? 'Reduced motion is on. Enjoy a still scene, with no animation loop.' : 'Offline scenes are ready. Background tabs sleep automatically.';
+  if (state.playbackBlocked) message = 'Your WebView needs a tap before playing this video. It will stay muted.';
+  var element = state.panel.querySelector('#agy-anime-status');
+  element.textContent = message; element.dataset.error = state.statusError ? 'true' : 'false';
+  state.panel.querySelector('#agy-anime-play').hidden = !state.playbackBlocked;
+}
+function syncPanel() {
+  if (state.fab) { state.fab.dataset.active = settings.enabled ? 'true' : 'false'; state.fab.setAttribute('aria-expanded', state.panelOpen ? 'true' : 'false'); }
+  positionFloatingButton();
+  if (!state.panel) return;
+  state.panel.querySelector('#agy-anime-enabled').checked = settings.enabled;
+  state.panel.querySelector('#agy-anime-glass').checked = settings.glass;
+  state.panel.querySelector('#agy-anime-floating').checked = settings.floatingButton;
+  Array.prototype.forEach.call(state.panel.querySelectorAll('[data-preset]'), function (button) {
+    button.setAttribute('aria-pressed', settings.source === 'preset' && settings.preset === button.dataset.preset ? 'true' : 'false');
+  });
+  Array.prototype.forEach.call(state.panel.querySelectorAll('[data-option]'), function (input) {
+    var value = settings[input.dataset.option]; input.value = value;
+    state.panel.querySelector('#agy-anime-value-' + input.dataset.option).textContent = input._agyFormat(value);
+  });
+  var current = state.panel.querySelector('#agy-anime-media-name');
+  current.textContent = settings.source === 'preset' ? 'Offline scene selected' : (settings.media ? settings.media.name : 'Custom media');
+  var urlInput = state.panel.querySelector('#agy-anime-url');
+  if (doc.activeElement !== urlInput && settings.source === 'url' && settings.media) urlInput.value = settings.media.url;
+  updatePanelStatus();
+}
+function openPanel() {
+  if (state.destroyed) return;
+  if (!doc.body) { state.wantPanel = true; return; }
+  if (!state.installed) install();
+  buildPanel();
+  if (state.panelOpen) return;
+  state.panelOpen = true; state.returnFocus = doc.activeElement;
+  state.panel.hidden = false;
+  state.appRoot = doc.getElementById('root');
+  if (state.appRoot && 'inert' in state.appRoot) { state.rootWasInert = state.appRoot.inert; state.appRoot.inert = true; }
+  syncPanel();
+  var close = state.panel.querySelector('.agy-anime-close');
+  if (close) close.focus();
+}
+function closePanel() {
+  if (!state.panelOpen || !state.panel) return;
+  state.panelOpen = false; state.panel.hidden = true;
+  if (state.appRoot && 'inert' in state.appRoot) state.appRoot.inert = state.rootWasInert;
+  if (state.returnFocus && state.returnFocus.isConnected && !state.returnFocus.hidden) {
+    try { state.returnFocus.focus({ preventScroll: true }); } catch (e) { state.returnFocus.focus(); }
+  }
+  state.returnFocus = null; state.appRoot = null; syncPanel();
+}
+function togglePanel() { if (state.panelOpen) closePanel(); else openPanel(); }
+
+/** Mounting, adaptive-resolution RAF scheduler and lifecycle management. */
+function stopFrames() {
+  if (state.raf) window.cancelAnimationFrame(state.raf);
+  state.raf = 0; state.lastFrame = 0; state.nextFrame = 0;
+}
+function releaseScene() {
+  if (state.scene) state.scene.dispose();
+  state.scene = null; state.sceneId = '';
+}
+function resizeStage(force) {
+  if (!state.canvas) return;
+  var w = Math.max(1, window.innerWidth || doc.documentElement.clientWidth || 412);
+  var h = Math.max(1, window.innerHeight || doc.documentElement.clientHeight || 800);
+  // Two large buffers (the visible canvas + cached sky) are capped, not full native 4x DPR.
+  var budget = 2800000 * state.quality;
+  var ratio = Math.max(0.5, Math.min(window.devicePixelRatio || 1, 2.5, Math.sqrt(budget / (w * h))));
+  var changed = w !== state.width || h !== state.height || Math.abs(ratio - state.dpr) > 0.01;
+  state.width = w; state.height = h; state.dpr = ratio;
+  positionFloatingButton();
+  if (!settings.enabled) return;
+  if (force || changed || state.canvas.width <= 1) {
+    releaseScene();
+    state.canvas.width = Math.ceil(w * ratio); state.canvas.height = Math.ceil(h * ratio);
+    if (state.context) state.context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    // Rebuild a frozen image at the new viewport on its next resume/freeze cycle.
+    if (state.media && state.media.frozenCanvas) {
+      state.media.frozenCanvas.style.objectFit = 'cover';
+    }
+  }
+}
+function ensureScene() {
+  if (state.media || !settings.enabled || !state.context) return;
+  resizeStage(false);
+  if (state.scene && state.sceneId === settings.preset) return;
+  releaseScene();
+  try {
+    state.scene = createScene(settings.preset, state.width, state.height, state.dpr, state.quality);
+    state.sceneId = settings.preset; state.renderFailed = false;
+  } catch (error) {
+    state.renderFailed = true;
+    setStatus('Canvas effects are unavailable in this WebView. Custom images and videos can still be used.', true);
+  }
+}
+function paintStill() {
+  if (!settings.enabled || !state.scene || state.media || !state.context || state.renderFailed) return;
+  try { state.scene.render(state.context, state.time, 0); }
+  catch (error) { state.renderFailed = true; setStatus('The scene could not render. Try another preset.', true); }
+}
+function shouldAnimate() {
+  return settings.enabled && !state.destroyed && !doc.hidden && !state.suspended && !state.reducedMotion && !state.media && !!state.scene && !state.renderFailed;
+}
+function renderFrame(now) {
+  state.raf = 0;
+  if (!shouldAnimate()) return;
+  // Accumulated deadlines also cap 90/120 Hz screens near 60 fps, without a timer loop.
+  if (!state.nextFrame || now + 0.4 >= state.nextFrame) {
+    var dt = state.lastFrame ? Math.min((now - state.lastFrame) / 1000, 0.05) : 0;
+    state.lastFrame = now;
+    state.nextFrame = state.nextFrame ? state.nextFrame + 1000 / 60 : now + 1000 / 60;
+    if (state.nextFrame < now - 20) state.nextFrame = now + 1000 / 60;
+    state.time += dt * settings.speed;
+    var before = window.performance.now();
+    try { state.scene.render(state.context, state.time, dt * settings.speed); }
+    catch (error) {
+      state.renderFailed = true; setStatus('The scene could not render. Try another preset.', true); return;
+    }
+    var cost = window.performance.now() - before;
+    state.frames++;
+    state.averageDrawMs = state.averageDrawMs ? state.averageDrawMs * 0.95 + cost * 0.05 : cost;
+    state.slowFrames = state.averageDrawMs > 11 ? state.slowFrames + 1 : 0;
+    if (state.slowFrames > 90 && state.quality > 0.6) {
+      // Lower particle count and backing resolution before sacrificing smoothness.
+      state.quality = Math.max(0.55, state.quality * 0.78); state.slowFrames = 0;
+      resizeStage(true); ensureScene();
+    }
+  }
+  if (shouldAnimate()) state.raf = window.requestAnimationFrame(renderFrame);
+}
+function syncMotion() {
+  if (!state.installed) return;
+  syncMediaPlayback();
+  if (shouldAnimate()) {
+    if (!state.raf) state.raf = window.requestAnimationFrame(renderFrame);
+  } else stopFrames();
+  updatePanelStatus();
+}
+function applySettings() {
+  if (!state.installed || state.destroyed) return;
+  var html = doc.documentElement;
+  html.classList.toggle('agy-anime-enabled', settings.enabled);
+  html.classList.toggle('agy-anime-glass', settings.enabled && settings.glass);
+  html.style.setProperty('--agy-anime-opacity', String(settings.opacity));
+  html.style.setProperty('--agy-anime-dim', String(settings.dim));
+  html.style.setProperty('--agy-anime-blur', settings.blur + 'px');
+  state.stage.hidden = !settings.enabled;
+  if (!settings.enabled) {
+    stopFrames(); releaseActiveMedia(); releaseScene();
+    state.canvas.width = state.canvas.height = 1;
+    syncPanel(); return;
+  }
+  if (state.media && (settings.source === 'preset' || state.media.key !== selectionKey())) releaseActiveMedia();
+  resizeStage(false);
+  if (state.media) releaseScene();
+  else {
+    ensureScene(); paintStill();
+    if (settings.source !== 'preset') restoreMedia();
+  }
+  state.canvas.hidden = !!state.media;
+  state.mediaHost.hidden = !state.media;
+  syncMotion(); syncPanel();
+}
+function setPreset(id) {
+  if (!isPreset(id)) throw new RangeError('Unknown anime preset: ' + String(id));
+  if (state.destroyed) return copySettings(settings);
+  cancelPendingMedia(); state.restoringKey = ''; state.failedMediaKey = '';
+  settings.preset = id; settings.source = 'preset'; settings.media = null; settings.enabled = true;
+  state.renderFailed = false; releaseScene(); setStatus('');
+  applySettings(); announceChange(true); return copySettings(settings);
+}
+function setEnabled(enabled) {
+  if (state.destroyed) return copySettings(settings);
+  settings.enabled = !!enabled;
+  if (!settings.enabled) { cancelPendingMedia(); state.restoringKey = ''; }
+  else state.failedMediaKey = '';
+  applySettings(); announceChange(true); return copySettings(settings);
+}
+function setOptions(options) {
+  if (!options || typeof options !== 'object' || state.destroyed) return copySettings(settings);
+  var next = copySettings(settings);
+  ['opacity', 'dim', 'blur', 'speed', 'glass', 'floatingButton', 'buttonPosition'].forEach(function (key) {
+    if (Object.prototype.hasOwnProperty.call(options, key)) next[key] = options[key];
+  });
+  settings = sanitizeSettings(next);
+  applySettings(); announceChange(false); return copySettings(settings);
+}
+function install() {
+  if (state.installed || state.destroyed || !doc.body) return;
+  state.installed = true;
+  var stage = doc.createElement('div'); stage.id = 'agy-anime-wallpaper'; stage.hidden = true;
+  stage.setAttribute('aria-hidden', 'true'); stage.setAttribute('role', 'presentation');
+  var visual = doc.createElement('div'); visual.className = 'agy-anime-visual';
+  var canvas = doc.createElement('canvas'); canvas.id = 'agy-anime-canvas'; canvas.width = canvas.height = 1;
+  var media = doc.createElement('div'); media.id = 'agy-anime-media'; media.hidden = true;
+  var dim = doc.createElement('div'); dim.className = 'agy-anime-dim';
+  visual.appendChild(canvas); visual.appendChild(media); stage.appendChild(visual); stage.appendChild(dim);
+  doc.body.insertBefore(stage, doc.body.firstChild);
+  state.stage = stage; state.visual = visual; state.canvas = canvas; state.mediaHost = media;
+  if (state.media) media.appendChild(state.media.element);
+  state.context = canvas.getContext('2d', { alpha: false });
+  if (!state.context) setStatus('Canvas effects are not supported. You can still choose custom media.', true);
+  try { if (window.navigator.connection && window.navigator.connection.saveData) state.quality = 0.7; } catch (e) {}
+  createFloatingButton();
+  listen(doc, 'visibilitychange', function () {
+    if (doc.hidden) persistSettings(true);
+    if (!doc.hidden && settings.enabled && settings.source !== 'preset' && !state.media) applySettings();
+    else syncMotion();
+  });
+  listen(window, 'pagehide', function () { state.suspended = true; persistSettings(true); syncMotion(); });
+  listen(window, 'pageshow', function () {
+    state.suspended = false;
+    if (settings.enabled && settings.source !== 'preset' && !state.media) applySettings();
+    else syncMotion();
+  });
+  function resized() {
+    positionFloatingButton();
+    window.clearTimeout(state.resizeTimer);
+    state.resizeTimer = window.setTimeout(function () {
+      state.resizeTimer = 0;
+      if (!settings.enabled || state.destroyed || !state.context) return;
+      resizeStage(false); ensureScene(); paintStill(); syncMotion();
+    }, 100);
+  }
+  listen(window, 'resize', resized);
+  if (window.visualViewport) listen(window.visualViewport, 'resize', resized);
+  if (window.matchMedia) {
+    var motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    state.reducedMotion = motion.matches;
+    var motionChanged = function () { state.reducedMotion = motion.matches; paintStill(); syncMotion(); };
+    if (motion.addEventListener) listen(motion, 'change', motionChanged);
+    else if (motion.addListener) {
+      motion.addListener(motionChanged); state.disposers.push(function () { motion.removeListener(motionChanged); });
+    }
+  }
+  listen(window, 'storage', function (event) {
+    if (event.key !== STORAGE_KEY && event.key !== null) return;
+    cancelPendingMedia(); state.restoringKey = ''; state.failedMediaKey = '';
+    settings = readSettings(); applySettings();
+  });
+  applySettings();
+  if (state.wantPanel) { state.wantPanel = false; openPanel(); }
+}
+function destroy() {
+  if (state.destroyed) return;
+  if (state.saveTimer) persistSettings(true);
+  closePanel(); cancelPendingMedia(); stopFrames(); releaseActiveMedia(); releaseScene();
+  state.destroyed = true; state.installed = false;
+  window.clearTimeout(state.resizeTimer);
+  state.disposers.splice(0).forEach(function (dispose) { dispose(); });
+  [state.stage, state.panel, state.fab].forEach(function (element) { if (element && element.parentNode) element.parentNode.removeChild(element); });
+  if (state.db) state.db.close();
+  doc.documentElement.classList.remove('agy-anime-enabled', 'agy-anime-glass');
+  ['--agy-anime-opacity', '--agy-anime-dim', '--agy-anime-blur'].forEach(function (name) { doc.documentElement.style.removeProperty(name); });
+  if (window.AgyAnimeWallpaper) window.AgyAnimeWallpaper.__installed = false;
+}
+
+/** Last fragment: expose stable integration points, then install after body exists. */
+window.AgyAnimeWallpaper = {
+  __installed: true,
+  version: '1.0.0',
+  openPanel: openPanel,
+  closePanel: closePanel,
+  togglePanel: togglePanel,
+  setPreset: setPreset,
+  setEnabled: setEnabled,
+  setOptions: setOptions,
+  setFloatingButton: function (visible) { return setOptions({ floatingButton: !!visible }); },
+  setMediaFile: setMediaFile,
+  setMediaUrl: setMediaUrl,
+  clearMedia: clearSavedMedia,
+  getSettings: function () { return copySettings(settings); },
+  getPresets: function () { return copySettings(PRESETS); },
+  resumeMedia: syncMediaPlayback,
+  destroy: destroy,
+  probe: function () {
+    return {
+      installed: state.installed, enabled: settings.enabled, source: settings.source,
+      preset: settings.preset, running: !!state.raf, reducedMotion: state.reducedMotion,
+      suspended: state.suspended, frames: state.frames,
+      drawMs: Math.round(state.averageDrawMs * 100) / 100,
+      width: state.width, height: state.height, dpr: state.dpr, quality: state.quality,
+      mediaLoaded: !!state.media, loading: !!state.pendingMedia || !!state.restoringKey,
+      playbackBlocked: state.playbackBlocked
+    };
+  }
+};
+
+if (doc.readyState === 'loading') listen(doc, 'DOMContentLoaded', install, { once: true });
+else install();
+
+
+})();

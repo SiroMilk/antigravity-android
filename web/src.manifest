@@ -56,3 +56,28 @@ src/patches/startup_ready/console-hook.js
 src/patches/startup_ready/detect-ui.js
 src/patches/startup_ready/arm.js
 src/patches/startup_ready/public-api.js
+
+bundle iife patches/anime_wallpaper.js
+src/patches/anime_wallpaper/config.js
+src/patches/anime_wallpaper/scenes.js
+src/patches/anime_wallpaper/media.js
+src/patches/anime_wallpaper/ui.js
+src/patches/anime_wallpaper/install.js
+src/patches/anime_wallpaper/public-api.js
+
+bundle iife patches/custom_provider.js
+src/patches/custom_provider/store.js
+src/patches/custom_provider/client.js
+src/patches/custom_provider/markdown.js
+src/patches/custom_provider/ui.js
+src/patches/custom_provider/public-api.js
+src/patches/custom_provider/install.js
+
+bundle iife patches/perf_boost.js
+src/patches/perf_boost/config.js
+src/patches/perf_boost/ui.js
+src/patches/perf_boost/optimizer.js
+src/patches/perf_boost/hud.js
+src/patches/perf_boost/command-palette.js
+src/patches/perf_boost/install.js
+src/patches/perf_boost/public-api.js

@@ -1,0 +1,289 @@
+/* Anime Live Wallpaper / Wibu Studio. Inert until agy-anime-enabled is present. */
+html.agy-anime-enabled body { isolation: isolate; }
+
+#agy-anime-wallpaper {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  contain: strict;
+  background: #0b1126;
+}
+#agy-anime-wallpaper[hidden],
+#agy-anime-wallpaper [hidden],
+#agy-anime-panel[hidden],
+#agy-anime-panel [hidden],
+#agy-anime-fab[hidden] { display: none !important; }
+
+.agy-anime-visual {
+  position: absolute;
+  inset: -16px;
+  opacity: var(--agy-anime-opacity, .9);
+  filter: blur(var(--agy-anime-blur, 0px));
+  transform: translateZ(0);
+}
+#agy-anime-canvas,
+#agy-anime-media,
+.agy-anime-media-element {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.agy-anime-dim {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  opacity: var(--agy-anime-dim, .28);
+}
+
+/* Only known structural app surfaces; no global div opacity, text or editor recoloring. */
+html.agy-anime-enabled {
+  --agy-anime-surface: rgba(14, 20, 35, .28);
+  --agy-anime-panel-surface: rgba(17, 24, 41, .67);
+  --agy-anime-code-surface: rgba(11, 16, 27, .96);
+}
+html.agy-anime-enabled.light,
+html.agy-anime-enabled.vscode-light,
+html.agy-anime-enabled body:is(.theme-light, .vscode-light, .light) {
+  --agy-anime-surface: rgba(244, 247, 253, .35);
+  --agy-anime-panel-surface: rgba(247, 249, 255, .83);
+  --agy-anime-code-surface: rgba(249, 250, 254, .97);
+}
+html.agy-anime-enabled body:is(.theme-dark, .vscode-dark) {
+  --agy-anime-surface: rgba(14, 20, 35, .28);
+  --agy-anime-panel-surface: rgba(17, 24, 41, .67);
+  --agy-anime-code-surface: rgba(11, 16, 27, .96);
+}
+html.agy-anime-enabled #root,
+html.agy-anime-enabled #root > .theme-standalone,
+html.agy-anime-enabled #root > .bg-background,
+html.agy-anime-enabled #root > div > .theme-standalone {
+  background-color: transparent !important;
+}
+html.agy-anime-enabled #root :is(main, section, div).bg-background:not([role="dialog"]):not([role="menu"]):not([role="listbox"]) {
+  background-color: var(--agy-anime-surface) !important;
+}
+html.agy-anime-enabled #root :is(main, section, div):is(.bg-sidebar, .bg-sidebar-muted, .bg-sidebar-secondary, .bg-card, .bg-muted) {
+  background-color: var(--agy-anime-panel-surface) !important;
+}
+/* Popovers and code remain opaque enough to read over the brightest neon scene. */
+html.agy-anime-enabled #root :is(pre, .monaco-editor, .cm-editor, [role="dialog"], [role="menu"], [role="listbox"]) {
+  background-color: var(--agy-anime-code-surface) !important;
+}
+html.agy-anime-enabled.agy-anime-glass #root :is(.user-input-buttons-container, [data-agy-wallpaper-glass]) {
+  background-color: var(--agy-anime-panel-surface) !important;
+  -webkit-backdrop-filter: blur(9px);
+  backdrop-filter: blur(9px);
+}
+@supports selector(div:has(textarea)) {
+  html.agy-anime-enabled.agy-anime-glass #root div.bg-card:has(textarea) {
+    -webkit-backdrop-filter: blur(9px);
+    backdrop-filter: blur(9px);
+  }
+}
+
+.agy-anime-fab {
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right, 0px));
+  bottom: max(96px, calc(env(safe-area-inset-bottom, 0px) + 80px));
+  z-index: 2147482990;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  min-width: 46px;
+  padding: 0;
+  border: 1px solid rgba(244, 168, 195, .45);
+  border-radius: 17px 17px 8px 17px;
+  background: rgba(20, 29, 51, .94);
+  color: #f4a8c3;
+  box-shadow: 0 4px 20px #0005;
+  font: 27px/1 system-ui, sans-serif;
+  cursor: pointer;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.agy-anime-fab[data-active="true"] { border-color: #f4a8c3; color: #ffe1ec; }
+.agy-anime-fab:active { background: #303450; }
+
+.agy-anime-panel {
+  --agy-studio-ink: #e9edf8;
+  --agy-studio-quiet: #a8b4ce;
+  --agy-studio-edge: rgba(168, 183, 216, .18);
+  --agy-studio-pink: #f4a8c3;
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: flex;
+  justify-content: flex-end;
+  color: var(--agy-studio-ink);
+  text-align: left;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color-scheme: dark;
+  overscroll-behavior: contain;
+  -webkit-tap-highlight-color: transparent;
+}
+.agy-anime-panel *, .agy-anime-panel *::before, .agy-anime-panel *::after { box-sizing: border-box; }
+.agy-anime-panel button, .agy-anime-panel input, .agy-anime-panel select { font: inherit; }
+.agy-anime-panel button { cursor: pointer; }
+.agy-anime-backdrop {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  background: rgba(3, 6, 17, .58);
+  cursor: default !important;
+}
+.agy-anime-drawer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(438px, 100%);
+  max-height: 100%;
+  height: 100%;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  border-left: 1px solid rgba(187, 170, 216, .24);
+  background: #10192ff5;
+  box-shadow: -20px 0 70px #03061066;
+  animation: agy-studio-arrive 180ms ease-out;
+}
+.agy-anime-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 25px 20px 19px;
+  border-bottom: 1px solid var(--agy-studio-edge);
+}
+.agy-anime-header h2 { margin: 0; font-size: 23px; font-weight: 650; letter-spacing: -.5px; color: #f5edf5; }
+.agy-anime-header h2 span { margin-left: 7px; font-size: 23px; color: var(--agy-studio-pink); font-weight: 400; }
+.agy-anime-header p { margin: 4px 0 0; color: var(--agy-studio-quiet); font-size: 12px; }
+.agy-anime-close {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--agy-studio-edge);
+  border-radius: 50%;
+  background: transparent;
+  color: #d8deef;
+  font-size: 26px !important;
+  line-height: 1 !important;
+}
+.agy-anime-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 0 20px 20px;
+  scrollbar-width: thin;
+  scrollbar-color: #58607e transparent;
+}
+.agy-anime-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 68px;
+  padding: 12px 0;
+  cursor: pointer;
+  border-bottom: 1px solid var(--agy-studio-edge);
+}
+.agy-anime-toggle > span { font-weight: 550; }
+.agy-anime-toggle small { display: block; margin-top: 3px; color: var(--agy-studio-quiet); font-size: 11px; font-weight: 400; }
+.agy-anime-toggle input { width: 20px; height: 20px; flex-shrink: 0; accent-color: var(--agy-studio-pink); cursor: pointer; }
+.agy-anime-master { margin-bottom: 24px; }
+.agy-anime-master > span { font-size: 15px; }
+.agy-anime-fieldset { margin: 0 0 26px; padding: 0; min-width: 0; border: 0; }
+.agy-anime-fieldset > legend { margin-bottom: 12px; padding: 0; font-size: 14px; font-weight: 600; color: #e9e3f4; }
+.agy-anime-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+.agy-anime-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+  margin: 0;
+  padding: 0 0 9px;
+  overflow: hidden;
+  border: 1px solid var(--agy-studio-edge);
+  border-radius: 11px;
+  background: #172239;
+  color: #e7edf9;
+  text-align: left;
+}
+.agy-anime-preset[aria-pressed="true"] { border-color: var(--agy-studio-pink); box-shadow: 0 0 0 1px var(--agy-studio-pink); }
+.agy-anime-preset-caption { display: block; margin: 9px 7px 3px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.agy-anime-preset small { margin: 0 7px; color: #a7b6d2; font-size: 10px; line-height: 1.45; }
+.agy-anime-thumb { position: relative; display: block; overflow: hidden; height: 83px; padding: 9px; font-size: 29px; line-height: 1; text-align: left; color: #ffffffc7; }
+.agy-anime-thumb-sakura_night {
+  background: radial-gradient(circle at 76% 27%, #fff6de 0 9%, #d9e2ff44 10%, transparent 25%), radial-gradient(ellipse at 8% 92%, #d98eb5 0 3%, transparent 4%), linear-gradient(150deg, #101b44, #3a2847);
+}
+.agy-anime-thumb-sakura_night::after { content: '✿ ･ ✿'; position: absolute; right: 5px; bottom: 11px; color: #eda9c1; font-size: 17px; transform: rotate(-30deg); }
+.agy-anime-thumb-cyber_tokyo {
+  background: repeating-linear-gradient(105deg, transparent 0 10px, #82e6f233 11px, transparent 12px 23px), linear-gradient(140deg, #171437, #582b65 65%, #0a3d56);
+}
+.agy-anime-thumb-cyber_tokyo::after { content: ''; position: absolute; left: 12px; right: 7px; bottom: -2px; height: 38px; border-left: 3px solid #ef71c6; border-right: 3px solid #80dbe7; background: repeating-linear-gradient(90deg, #101c34 0 12px, #3d315a 13px 15px, #141b32 16px 23px); box-shadow: 15px -10px 0 -3px #151c36; }
+.agy-anime-thumb-shinkai_sky { background: linear-gradient(160deg, #13264f, #7b67a5 53%, #f2b69b); }
+.agy-anime-thumb-shinkai_sky::after { content: ''; position: absolute; right: 10px; top: 20px; width: 62px; height: 2px; background: linear-gradient(90deg, transparent, #e9f4ff); transform: rotate(32deg); box-shadow: 8px 22px 18px 5px #e8c4d633; }
+.agy-anime-import, .agy-anime-apply {
+  min-height: 44px;
+  padding: 10px 13px;
+  border: 1px solid #efb4d15e;
+  border-radius: 9px;
+  background: #f4a8c314;
+  color: #f7c8dd;
+  font-weight: 550 !important;
+}
+.agy-anime-import { width: 100%; }
+.agy-anime-hint { margin: 10px 0 14px; color: var(--agy-studio-quiet); font-size: 11px; line-height: 1.65; }
+.agy-anime-label { display: block; margin-bottom: 7px; font-size: 12px; }
+.agy-anime-url, .agy-anime-url-row select {
+  min-width: 0;
+  min-height: 43px;
+  padding: 9px 11px;
+  border: 1px solid #a8b7d838;
+  border-radius: 8px;
+  background: #0b1427;
+  color: var(--agy-studio-ink);
+}
+.agy-anime-url { width: 100%; font-size: 16px !important; }
+.agy-anime-url::placeholder { color: #8491ad; }
+.agy-anime-url-row { display: flex; gap: 9px; margin-top: 9px; }
+.agy-anime-url-row select { flex: 1; font-size: 12px; }
+.agy-anime-current { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 11px; color: var(--agy-studio-quiet); font-size: 11px; overflow-wrap: anywhere; }
+.agy-anime-current button { min-height: 36px; padding: 3px 0; border: 0; background: none; color: #dfb0ce; text-decoration: underline; text-underline-offset: 3px; font-size: 11px; }
+.agy-anime-range { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 3px 8px; min-height: 68px; font-size: 12px; cursor: pointer; }
+.agy-anime-range output { color: #f4bfd4; font-variant-numeric: tabular-nums; }
+.agy-anime-range input { grid-column: 1 / -1; width: 100%; margin: 0; height: 34px; accent-color: #f4a8c3; cursor: pointer; touch-action: pan-y; }
+.agy-anime-status { min-height: 20px; margin: 17px 0 0; color: #a7d9d7; font-size: 12px; overflow-wrap: anywhere; }
+.agy-anime-status[data-error="true"] { color: #ffc0b9; }
+#agy-anime-play { margin-top: 12px; }
+.agy-anime-footer { padding: 13px 20px calc(13px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--agy-studio-edge); color: #a8b4ce; font-size: 10px; }
+.agy-anime-footer span { color: #f4a8c3; margin-right: 5px; }
+.agy-anime-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Scoped, strong enough to beat the host's !important generic focus reset. */
+#agy-anime-panel :is(button, input, select):focus-visible,
+#agy-anime-fab:focus-visible {
+  outline: 2px solid #aadff0 !important;
+  outline-offset: 3px !important;
+  box-shadow: none !important;
+}
+@keyframes agy-studio-arrive { from { opacity: .7; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }
+@media (max-width: 350px) {
+  .agy-anime-content { padding-right: 14px; padding-left: 14px; }
+  .agy-anime-header { padding-right: 14px; padding-left: 14px; }
+  .agy-anime-presets { gap: 6px; }
+  .agy-anime-preset-caption { font-size: 10px; margin-left: 5px; margin-right: 5px; }
+  .agy-anime-preset small { font-size: 9px; margin-left: 5px; margin-right: 5px; }
+}
+@media (prefers-reduced-motion: reduce) { .agy-anime-drawer { animation: none; } }

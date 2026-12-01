@@ -1,0 +1,100 @@
+# Anime Live Wallpaper / Wibu Studio
+
+Self-contained, offline Canvas2D scenes plus persistent local image/GIF/video media.
+No npm dependencies, external fonts, downloaded art, React hooks, or native bridge.
+Disabled on first use; the small draggable flower opens the studio.
+
+## Integration (Master-owned files have NOT been changed)
+
+`web/build.sh` reads **`web/src.manifest`**, rather than a hard-coded source list.
+Add this bundle block to the manifest in exactly this order:
+
+```text
+bundle iife patches/anime_wallpaper.js
+src/patches/anime_wallpaper/config.js
+src/patches/anime_wallpaper/scenes.js
+src/patches/anime_wallpaper/media.js
+src/patches/anime_wallpaper/ui.js
+src/patches/anime_wallpaper/install.js
+src/patches/anime_wallpaper/public-api.js
+```
+
+In `index.html`, load `./anime_wallpaper.css` **after** `compiled_tailwind.css`.
+Load `./generated/patches/anime_wallpaper.js` after `theme_sync.js` (before or
+after bridge.core is fine), without reordering the existing locked script chain.
+It initializes at DOMContentLoaded, supports later app mounts, and is idempotent.
+Do not include `selftest.cjs` or this README in the production bundle.
+
+## Public API
+
+```js
+window.AgyAnimeWallpaper.openPanel();
+window.AgyAnimeWallpaper.togglePanel();
+window.AgyAnimeWallpaper.closePanel();
+window.AgyAnimeWallpaper.setPreset('sakura_night'); // enables wallpaper
+window.AgyAnimeWallpaper.setPreset('cyber_tokyo');
+window.AgyAnimeWallpaper.setPreset('shinkai_sky');
+window.AgyAnimeWallpaper.setEnabled(false);
+window.AgyAnimeWallpaper.setOptions({opacity: 0.9, dim: 0.28, blur: 0, speed: 1, glass: true});
+window.AgyAnimeWallpaper.setFloatingButton(false); // command palette can still open it
+await window.AgyAnimeWallpaper.setMediaFile(file); // File/Blob, validates and persists
+await window.AgyAnimeWallpaper.setMediaUrl('https://example.com/clip.webm');
+await window.AgyAnimeWallpaper.setMediaUrl('https://example.com/media?id=123', 'video');
+await window.AgyAnimeWallpaper.clearMedia(); // selects offline scene, deletes local Blob
+window.AgyAnimeWallpaper.getSettings(); // defensive copy, no temporary ObjectURLs
+window.AgyAnimeWallpaper.getPresets();
+window.AgyAnimeWallpaper.probe(); // lifecycle / draw-cost diagnostics
+window.AgyAnimeWallpaper.destroy(); // release resources, listeners and owned DOM
+```
+
+Options are sanitized/clamped. Unknown preset IDs throw `RangeError`; media
+operations return rejecting Promises on unsupported/undecodable files, blocked
+storage, or invalid URLs. A later selection cancels pending work with `AbortError`.
+Subscribe to `window` event `agy-anime-wallpaper-change` for integration updates.
+
+Settings: `localStorage.agy_anime_wallpaper_v1`. One local Blob is stored in
+IndexedDB `agy_anime_wallpaper_media_v1`, store `files`, key `active`. Media is
+committed only after decoding and successful IndexedDB transaction completion.
+URLs permit only http/https; they are saved as URLs, not downloaded for offline
+use. The URL selector can explicitly choose video for extensionless CDN links.
+Filenames/messages are inserted as text, never HTML. Local uploads are not sent
+to any server. Maximum upload size: 100 MiB. Browser/app storage clearing removes
+local media, and persistence requires the same WebView origin on the next launch.
+
+## Motion, power and readability
+
+- RAF targets 60 fps with accumulated deadlines, including 90/120 Hz displays.
+  Actual device FPS depends on the WebView/GPU and app workload; it is not a
+  universal measured guarantee. DPR is capped at 2.5 and approximately 2.8M
+  backing pixels, with adaptive quality reduction when draws stay too expensive.
+- Sky geometry, moon glow, city, cloud shapes and particle sprites are cached.
+  No frame-by-frame DOM changes, particle gradients, timers, or `shadowBlur`.
+- `visibilitychange`, `pagehide/pageshow`, and reduced-motion stop the RAF loop.
+  Videos pause; images/GIFs become a still canvas and release their decoder src.
+  Muted inline video uses native decoding, not Canvas frame copies. GIF timing
+  remains native; animation speed affects Canvas scenes and video playback.
+- Scoped structural surface overrides expose wallpaper only while enabled;
+  text colors and syntax tokens remain the app's. Code and popovers retain
+  strong dark/light backplates. Body `theme-light` / `theme-dark` are respected.
+- Glass targets the composer and optional `[data-agy-wallpaper-glass]` surfaces,
+  not every scroll container, to avoid stacked full-screen backdrop filters.
+- Drawer has Escape/Tab handling, focus restoration, root inert preservation,
+  touch-size controls and safe-area padding. Hiding the FAB never disables API.
+
+## Verification
+
+```sh
+for f in web/src/patches/anime_wallpaper/*.js web/src/patches/anime_wallpaper/*.cjs; do
+  node --check "$f" || exit 1
+done
+node web/src/patches/anime_wallpaper/selftest.cjs
+bash web/tests/selftest.sh
+```
+
+The browser test uses real Chromium, Canvas, IndexedDB, GIF loading, and a locally
+recorded WebM; it requires Node's built-in WebSocket (Node 22+) and Chromium.
+Override `CHROME_BIN` on other hosts. On this Android device, SELinux denies
+app-domain library symlink reads: `CHROME_VIA_SU=1 node .../selftest.cjs` uses the
+su domain **while retaining the original app UID**, without relabeling libraries.
+Optional `ANIME_QA_DIR=/absolute/temp/path` writes the three scene screenshots
+and drawer screenshot for visual review. Tests and artifacts are not bundled.
