@@ -132,7 +132,7 @@ function buildPanel() {
     uiOperation(setMediaUrl(panel.querySelector('#agy-anime-url').value, panel.querySelector('#agy-anime-kind').value));
   });
   listen(panel.querySelector('#agy-anime-clear'), 'click', function () { uiOperation(clearSavedMedia()); });
-  listen(panel.querySelector('#agy-anime-play'), 'click', syncMediaPlayback);
+  listen(panel.querySelector('#agy-anime-play'), 'click', resumeWallpaper);
   listen(panel, 'keydown', function (event) {
     event.stopPropagation();
     if (event.key === 'Escape') { event.preventDefault(); closePanel(); return; }

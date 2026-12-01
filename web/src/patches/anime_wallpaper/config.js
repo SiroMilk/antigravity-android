@@ -62,16 +62,20 @@ function sanitizeSettings(input) {
   }
   return result;
 }
-function readSettings() {
-  try { return sanitizeSettings(JSON.parse(window.localStorage.getItem(STORAGE_KEY))); }
-  catch (e) { return copySettings(DEFAULTS); }
+function readSettings(fallback) {
+  try {
+    var value = JSON.parse(window.localStorage.getItem(STORAGE_KEY));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return copySettings(fallback || DEFAULTS);
+    return sanitizeSettings(value);
+  } catch (e) { return copySettings(fallback || DEFAULTS); }
 }
 
 var settings = readSettings();
 var state = {
   installed: false, destroyed: false, suspended: false, reducedMotion: false,
-  stage: null, visual: null, canvas: null, context: null, mediaHost: null,
-  scene: null, sceneId: '', media: null, pendingMedia: null, mediaRequest: 0,
+  stage: null, visual: null, canvas: null, context: null, mediaHost: null, dimLayer: null,
+  scene: null, sceneId: '', media: null, pendingMedia: null, mediaRequest: 0, selectingMedia: 0,
+  restoringKey: '', mediaRetryTimer: 0, mediaRetryCount: 0, mediaError: '',
   raf: 0, lastFrame: 0, time: 0, frames: 0, width: 0, height: 0, dpr: 1,
   averageDrawMs: 0, slowFrames: 0, quality: 1,
   saveTimer: 0, resizeTimer: 0, disposers: [],
@@ -114,6 +118,7 @@ function abortError() {
 }
 function cancelPendingMedia() {
   state.mediaRequest++;
+  window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0;
   if (state.pendingMedia) state.pendingMedia();
-  state.pendingMedia = null; state.restoringKey = '';
+  state.pendingMedia = null; state.restoringKey = ''; state.selectingMedia = 0;
 }

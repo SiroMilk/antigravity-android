@@ -60,6 +60,24 @@ use. The URL selector can explicitly choose video for extensionless CDN links.
 Filenames/messages are inserted as text, never HTML. Local uploads are not sent
 to any server. Maximum upload size: 100 MiB. Browser/app storage clearing removes
 local media, and persistence requires the same WebView origin on the next launch.
+After a successful file save, persistent browser storage is requested on a
+best-effort basis where supported. It cannot protect against explicit app-data
+clearing or recover a deleted Blob after the WebView process is gone.
+
+Transient media/IndexedDB failures never change `source` or `enabled`, and never
+show an offline preset in place of a selected custom wallpaper. The active
+media/frame (including a frozen image snapshot) stays mounted while a replacement
+decodes. Recovery reopens stale DB connections and creates a fresh Blob URL from
+IndexedDB, with the active Blob retained as an in-session backup. Five bounded
+foreground retries use backoff; visibility/pageshow, online and `resumeMedia()`
+restart recovery. Slow/background loads are not permanent failures. Object URLs
+are revoked only on cancellation, replacement or teardown, not on backgrounding.
+
+A shallow MutationObserver repairs only wallpaper-owned classes, CSS variables
+and layer attachment after host theme/DOM changes; it does not watch the chat
+subtree or reapply the host theme. `probe().recovering` and `probe().mediaError`
+expose recovery diagnostics. Video remains muted/inline/looping, resumes when
+visible, and explicitly restarts on `ended` while respecting reduced motion.
 
 ## Motion, power and readability
 

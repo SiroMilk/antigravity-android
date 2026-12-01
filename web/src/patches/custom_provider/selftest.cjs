@@ -214,3 +214,196 @@ test('caller cancellation and request deadlines abort the underlying fetch', asy
   await assert.rejects(client.fetchModels(store.active(), { timeoutMs: 10 }), /time|deadline/i);
   assert.equal(requests, 1);
 });
+
+test('legacy model IDs migrate to an editable multi-model catalog without losing options', () => {
+  const { store } = fixture();
+  const p = store.save({ ...profile(store), models: ['test-model', 'other-model'], temperature: 0, maxTokens: 8192 });
+  assert.equal(p.models[0].modelId, 'test-model');
+  assert.equal(p.models[0].maxOutputTokens, 8192);
+  assert.equal(p.models[0].temperature, 0);
+  store.save({ ...p, models: p.models.map(m => ({ ...m, contextWindow: 200000, displayName: 'Coder' })) });
+  const active = store.setModel(p.id, 'other-model');
+  assert.equal(active.model, 'other-model');
+  assert.equal(active.models[1].contextWindow, 200000);
+  assert.throws(() => store.setModel(p.id, 'missing'), /model/i);
+});
+
+test('per-model options are validated and extraBody rejects prototype pollution recursively', () => {
+  const { store } = fixture();
+  for (const changes of [{ contextWindow: -1 }, { topP: 2 }, { thinkingBudget: -1 },
+    { reasoningEffort: 'impossible' }, { frequencyPenalty: 9 }, { extraBody: '[]' },
+    { extraBody: '{"options":{"__proto__":{"polluted":true}}}' }]) {
+    assert.throws(() => store.save({ ...profile(store), models: [{ modelId: 'test-model', ...changes }] }));
+  }
+  assert.equal({}.polluted, undefined);
+});
+
+test('OpenCode legacy and native config import/export preserve catalog limits, settings and default model', () => {
+  const { store } = fixture();
+  store.importOpenCode(JSON.stringify({ model: 'gateway/vendor/coder', provider: { gateway: {
+    name: 'Gateway', npm: '@ai-sdk/openai-compatible', options: { baseURL: 'https://gateway.invalid/v1', apiKey: '{env:KEY}' },
+    models: { 'vendor/coder': { name: 'Coder Pro', limit: { context: 1000000, output: 32768 },
+      options: { reasoningEffort: 'xhigh', topP: 0.8, extraBody: { provider: { order: ['x'] } } }, reasoning: true, tool_call: true } }
+  } } }));
+  assert.equal(store.active().model, 'vendor/coder');
+  assert.equal(store.active().apiKey, ''); // Browser must not send unresolved env/file placeholders.
+  assert.equal(store.active().models[0].contextWindow, 1000000);
+  assert.equal(store.active().models[0].reasoningEffort, 'xhigh');
+  const exported = JSON.parse(store.exportOpenCode());
+  assert.equal(exported.providers.gateway.models['vendor/coder'].limit.output, 32768);
+  assert.equal(exported.providers.gateway.settings.apiKey, undefined);
+  store.importOpenCode(JSON.stringify(exported));
+  assert.equal(store.active().models[0].capabilities.tools, true);
+  const before = store.exportConfig();
+  assert.throws(() => store.importOpenCode('{"provider":{"bad":{"options":{"baseURL":"javascript:bad"}}}}'));
+  assert.equal(store.exportConfig(), before);
+});
+
+test('editable agent presets persist and do not claim tool execution', () => {
+  const { store, disk } = fixture();
+  assert.equal(store.agentModes().map(m => m.id).join(','), 'build,plan,debug,review,custom');
+  store.setAgentMode('plan');
+  store.saveAgentPrompt('plan', 'Plan carefully; do not edit.');
+  const reloaded = fixture(undefined, Object.fromEntries(disk)).store;
+  assert.equal(reloaded.agentMode().id, 'plan');
+  assert.equal(reloaded.agentMode().systemPrompt, 'Plan carefully; do not edit.');
+});
+
+test('selected model maps reasoning and sampling and deeply merges extraBody without changing message routing', async () => {
+  let sent;
+  const { store, client } = fixture(async (_url, init) => {
+    sent = JSON.parse(init.body);
+    return Response.json({ choices: [{ message: { content: 'Done' } }], usage: { prompt_tokens: 10, completion_tokens: 4 } });
+  });
+  store.save({ ...profile(store), models: [{ modelId: 'test-model', maxOutputTokens: 16384, reasoningEffort: 'xhigh',
+    topP: 0.7, temperature: 0, frequencyPenalty: 0.2, presencePenalty: -0.3, capabilities: { streaming: false, thinking: true },
+    extraBody: { provider: { order: ['a'], allow_fallbacks: false }, options: { num_ctx: 128000 } } }] });
+  const result = await client.chat([{ role: 'user', content: 'Hi' }], { extraBody: { provider: { order: ['b'] } } });
+  assert.equal(sent.stream, false);
+  assert.equal(sent.max_tokens, 16384);
+  assert.equal(sent.reasoning_effort, 'xhigh');
+  assert.equal(sent.top_p, 0.7);
+  assert.equal(sent.temperature, 0);
+  assert.equal(sent.frequency_penalty, 0.2);
+  assert.equal(sent.presence_penalty, -0.3);
+  assert.deepEqual(sent.provider, { order: ['b'], allow_fallbacks: false });
+  assert.equal(sent.options.num_ctx, 128000);
+  assert.ok(result.latencyMs >= 0);
+  assert.ok(result.tokensPerSecond >= 0);
+});
+
+test('Anthropic thinking maps effort to a valid budget and incompatible sampling is omitted', async () => {
+  let sent;
+  const { store, client } = fixture(async (_url, init) => {
+    sent = JSON.parse(init.body);
+    return Response.json({ content: [{ type: 'thinking', thinking: 'Visible summary' }, { type: 'text', text: 'Done' }], usage: { input_tokens: 4, output_tokens: 2 } });
+  });
+  const p = store.save({ ...profile(store, 'anthropic'), models: [{ modelId: 'test-model', maxOutputTokens: 16384,
+    reasoningEffort: 'high', thinkingBudget: 8192, temperature: 0.5, topP: 0.8 }] });
+  const result = await client.chat([{ role: 'user', content: 'Hi' }], { stream: false });
+  assert.deepEqual(sent.thinking, { type: 'enabled', budget_tokens: 8192 });
+  assert.equal(sent.temperature, undefined);
+  assert.equal(sent.top_p, undefined);
+  assert.equal(sent.reasoning_effort, undefined);
+  assert.equal(result.reasoning, 'Visible summary');
+  await assert.rejects(client.chat([{ role: 'user', content: 'Hi' }], { provider: { ...p, models: [{ ...p.models[0], thinkingBudget: 20000 }] } }), /budget|max.*tokens/i);
+});
+
+test('OpenAI-compatible SSE separates reasoning_content, OpenRouter reasoning details and usage-only tail', async () => {
+  const { store, client } = fixture(async () => sse([
+    'data: {"choices":[{"delta":{"reasoning_content":"First "}}]}\n\n',
+    'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"second"}]}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"Answer"},"finish_reason":"stop"}]}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6}}\n\ndata: [DONE]\n\n'
+  ]));
+  store.save(profile(store));
+  const reasoning = [];
+  const result = await client.chat([{ role: 'user', content: 'Hi' }], { onReasoning: text => reasoning.push(text) });
+  assert.equal(result.reasoning, 'First second');
+  assert.equal(reasoning.join(''), result.reasoning);
+  assert.equal(result.content, 'Answer');
+  assert.equal(result.usage.prompt_tokens, 12);
+  assert.equal(result.usage.completion_tokens, 6);
+});
+
+test('Anthropic thinking deltas and OpenAI reasoning summary events are collected separately', async () => {
+  const f = fixture(async () => sse([
+    'data: {"type":"content_block_start","content_block":{"type":"thinking","thinking":"Think "}}\n\n',
+    'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"more"}}\n\n',
+    'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}\n\n',
+    'data: {"type":"message_stop"}\n\n'
+  ]));
+  f.store.save(profile(f.store, 'anthropic'));
+  assert.equal((await f.client.chat([{ role: 'user', content: 'Hi' }])).reasoning, 'Think more');
+  const g = fixture(async () => sse(['data: {"type":"response.reasoning_summary_text.delta","delta":"Summary"}\n\ndata: {"type":"response.output_text.delta","delta":"Done"}\n\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":3}}}\n\n']));
+  g.store.save(profile(g.store));
+  const result = await g.client.chat([{ role: 'user', content: 'Hi' }]);
+  assert.equal(result.reasoning, 'Summary');
+  assert.equal(result.content, 'Done');
+});
+
+test('explicit adaptive thinking extraBody replaces the generated manual thinking budget', async () => {
+  let sent;
+  const { store, client } = fixture(async (_url, init) => { sent = JSON.parse(init.body); return Response.json({ content: [{ type: 'text', text: 'OK' }] }); });
+  store.save({ ...profile(store, 'anthropic'), models: [{ modelId: 'test-model', reasoningEffort: 'high', maxOutputTokens: 8192,
+    thinkingBudget: 4096, temperature: 0.2, extraBody: { thinking: { type: 'adaptive' }, output_config: { effort: 'high' } } }] });
+  await client.chat([{ role: 'user', content: 'Hi' }], { stream: false });
+  assert.deepEqual(sent.thinking, { type: 'adaptive' });
+  assert.equal(sent.temperature, undefined);
+  assert.deepEqual(JSON.parse(store.exportOpenCode()).providers[store.active().id].models['test-model'].body.thinking, { type: 'adaptive' });
+});
+
+test('OpenCode import honors expanded aliases, provider generation defaults and DeepSeek runtime packages', () => {
+  const { store } = fixture();
+  store.importOpenCode(JSON.stringify({ model: { providerID: 'deepseek', model: 'selected' }, providers: {
+    deepseek: { package: '@ai-sdk/deepseek', settings: { apiKey: 'imported-fake', temperature: 0, reasoningEffort: 'high' },
+      models: { first: {}, selected: { modelID: 'reasoner', settings: { topP: 0.8 } } } }
+  } }));
+  const p = store.active();
+  assert.equal(p.model, 'reasoner');
+  assert.equal(p.models[1].reasoningEffort, 'high');
+  assert.equal(p.models[1].temperature, 0);
+  assert.equal(p.models[1].topP, 0.8);
+  assert.equal(p.models[1].extraBody.apiKey, undefined);
+});
+
+test('reserved extraBody transcript overrides fail before any request', async () => {
+  let requests = 0;
+  const { store, client } = fixture(async () => { requests++; throw new Error('Not expected'); });
+  store.save(profile(store));
+  for (const key of ['model', 'messages', 'system', 'stream']) {
+    await assert.rejects(client.chat([{ role: 'user', content: 'Hi' }], { extraBody: { [key]: 'bad' } }), /cannot override/);
+  }
+  assert.equal(requests, 0);
+});
+
+test('OpenCode Anthropic manual thinking imports as editable model controls and roundtrips budget', () => {
+  const { store } = fixture();
+  store.importOpenCode(JSON.stringify({ provider: { anthropic: { models: { claude: { options: { thinking: { type: 'enabled', budget_tokens: 2048 } }, limit: { output: 8192 } } } } } }));
+  let model = store.active().models[0];
+  assert.equal(model.reasoningEffort, 'high');
+  assert.equal(model.thinkingBudget, 2048);
+  assert.equal(model.extraBody.thinking, undefined);
+  store.importOpenCode(store.exportOpenCode());
+  model = store.active().models[0];
+  assert.equal(model.thinkingBudget, 2048);
+  assert.equal(model.extraBody.thinking, undefined);
+});
+
+test('an empty tool_calls list is not a tool execution request', async () => {
+  const { store, client } = fixture(async () => Response.json({ choices: [{ message: { content: 'Text only', tool_calls: [] } }] }));
+  store.save(profile(store));
+  assert.equal((await client.chat([{ role: 'user', content: 'Hi' }])).content, 'Text only');
+});
+
+test('official OpenAI reasoning models use max_completion_tokens but an explicit max_tokens override is exclusive', async () => {
+  let sent;
+  const { store, client } = fixture(async (_url, init) => { sent = JSON.parse(init.body); return Response.json({ choices: [{ message: { content: 'OK' } }] }); });
+  store.save({ ...profile(store), model: 'o3', maxTokens: 8192 });
+  await client.chat([{ role: 'user', content: 'Hi' }], { stream: false });
+  assert.equal(sent.max_completion_tokens, 8192);
+  assert.equal(sent.max_tokens, undefined);
+  await client.chat([{ role: 'user', content: 'Hi' }], { stream: false, extraBody: { max_tokens: 42 } });
+  assert.equal(sent.max_tokens, 42);
+  assert.equal(sent.max_completion_tokens, undefined);
+});

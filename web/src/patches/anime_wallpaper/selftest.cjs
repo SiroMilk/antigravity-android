@@ -52,6 +52,18 @@ async function ready() {
     }
     check();
   })`);
+  await evaluate(`window.wallpaperUntil = async function (check, timeout = 6000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (check()) return true;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    const media=document.querySelector('#agy-anime-media video, #agy-anime-media img');
+    throw Error('Wallpaper recovery timed out: '+JSON.stringify({
+      probe:window.AgyAnimeWallpaper && AgyAnimeWallpaper.probe(), hidden:document.hidden,
+      media:media && {tag:media.tagName,paused:media.paused,readyState:media.readyState,error:media.error && media.error.code,src:media.getAttribute('src'),duration:media.duration,time:media.currentTime,network:media.networkState}
+    }));
+  }`);
 }
 async function settle() { await evaluate('new Promise(resolve => setTimeout(resolve, 180))'); }
 async function test(name, expression) {
@@ -203,6 +215,154 @@ async function test(name, expression) {
     }
     return false;
   })()`);
+  await test('theme class/style replacement preserves custom media and repairs only wallpaper classes', `(async () => {
+    AgyAnimeWallpaper.setOptions({glass:true});
+    const img=document.querySelector('#agy-anime-media img');
+    let changes=0;
+    const observer=new MutationObserver(records=>changes+=records.length);
+    observer.observe(document.documentElement,{attributes:true,attributeFilter:['class','style']});
+    document.documentElement.className='light host-theme';
+    document.documentElement.style.cssText='--background:#fff';
+    document.body.className='theme-standalone theme-light';
+    await wallpaperUntil(()=>document.documentElement.classList.contains('agy-anime-enabled'));
+    await new Promise(resolve=>setTimeout(resolve,100)); observer.disconnect();
+    const html=document.documentElement;
+    return html.classList.contains('agy-anime-glass') && html.classList.contains('host-theme') &&
+      html.classList.contains('light') && !html.classList.contains('dark') &&
+      html.style.getPropertyValue('--background')==='#fff' && html.style.getPropertyValue('--agy-anime-opacity')==='0.1' &&
+      AgyAnimeWallpaper.getSettings().source==='file' && AgyAnimeWallpaper.probe().mediaLoaded &&
+      document.querySelector('#agy-anime-media img')===img && document.querySelector('#agy-anime-canvas').hidden && changes<=8;
+  })()`);
+  await test('detached wallpaper layers are reattached without replacing or revoking active media', `(async () => {
+    const stage=document.querySelector('#agy-anime-wallpaper'), host=document.querySelector('#agy-anime-media');
+    const visual=stage.querySelector('.agy-anime-visual'), img=host.querySelector('img'), src=img.src;
+    stage.remove(); visual.remove(); host.remove(); img.remove(); stage.hidden=true;
+    await wallpaperUntil(()=>stage.parentNode===document.body && host.parentNode===visual && img.parentNode===host);
+    return visual.parentNode===stage && img.src===src && img.naturalWidth>0 && !stage.hidden &&
+      !host.hidden && AgyAnimeWallpaper.getSettings().source==='file' && document.querySelectorAll('#agy-anime-wallpaper').length===1;
+  })()`);
+  await test('transient media errors retain the custom selection and recover instead of showing a preset', `(async () => {
+    const img=document.querySelector('#agy-anime-media img'), src=img.src;
+    img.dispatchEvent(new Event('error'));
+    const retained=AgyAnimeWallpaper.probe().mediaLoaded && img.isConnected && img.src===src &&
+      document.querySelector('#agy-anime-canvas').hidden && !AgyAnimeWallpaper.probe().running;
+    await wallpaperUntil(()=>{
+      const next=document.querySelector('#agy-anime-media img');
+      return next && next!==img && next.naturalWidth>0;
+    });
+    const settings=AgyAnimeWallpaper.getSettings(), saved=JSON.parse(localStorage.getItem('agy_anime_wallpaper_v1'));
+    return retained && settings.enabled && settings.source==='file' && settings.media.name==='offline.png' && saved.source==='file';
+  })()`);
+  await test('visibility resume re-creates an invalidated Blob URL and keeps the frozen custom image until ready', `(async () => {
+    const img=document.querySelector('#agy-anime-media img'), old=img.src;
+    Object.defineProperty(document,'hidden',{configurable:true,value:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+    URL.revokeObjectURL(old);
+    delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));
+    await wallpaperUntil(()=>{
+      const next=document.querySelector('#agy-anime-media img');
+      return next && next!==img && next.src!==old && next.naturalWidth>0 && !next.hidden;
+    });
+    return AgyAnimeWallpaper.getSettings().source==='file' && AgyAnimeWallpaper.probe().mediaLoaded &&
+      document.querySelector('#agy-anime-canvas').hidden && !AgyAnimeWallpaper.probe().running;
+  })()`);
+  await test('a replaced body gets the existing custom wallpaper and theme observation back', `(async () => {
+    const img=document.querySelector('#agy-anime-media img'), body=document.createElement('body');
+    body.className='theme-light'; body.appendChild(document.querySelector('#root').cloneNode(true));
+    document.body.replaceWith(body);
+    await wallpaperUntil(()=>img.isConnected && document.querySelector('#agy-anime-wallpaper').parentNode===body);
+    document.documentElement.className='dark';
+    await wallpaperUntil(()=>document.documentElement.classList.contains('agy-anime-enabled'));
+    return AgyAnimeWallpaper.getSettings().source==='file' && !document.querySelector('#agy-anime-media').hidden;
+  })()`);
+  await test('a transient localStorage read error cannot disable or reset an active custom selection', `(() => {
+    const original=Storage.prototype.getItem, img=document.querySelector('#agy-anime-media img');
+    Storage.prototype.getItem=function(key) {
+      if(key==='agy_anime_wallpaper_v1') throw new DOMException('Temporarily unavailable','SecurityError');
+      return original.call(this,key);
+    };
+    try { window.dispatchEvent(new StorageEvent('storage',{key:'agy_anime_wallpaper_v1'})); }
+    finally { Storage.prototype.getItem=original; }
+    return AgyAnimeWallpaper.getSettings().source==='file' && AgyAnimeWallpaper.getSettings().enabled &&
+      AgyAnimeWallpaper.probe().mediaLoaded && document.querySelector('#agy-anime-media img')===img;
+  })()`);
+  await test('temporarily missing IndexedDB data never resets or animates a preset and retries on resume', `(async () => {
+    const blob=await(await fetch('/fixture.png')).blob();
+    const db=await new Promise((resolve,reject)=>{
+      const request=indexedDB.open('agy_anime_wallpaper_media_v1',1);
+      request.onsuccess=()=>resolve(request.result); request.onerror=()=>reject(request.error);
+    });
+    async function write(value) {
+      await new Promise((resolve,reject)=>{
+        const tx=db.transaction('files','readwrite'), store=tx.objectStore('files');
+        if(value) store.put(value,'active'); else store.delete('active');
+        tx.oncomplete=resolve; tx.onabort=()=>reject(tx.error);
+      });
+    }
+    AgyAnimeWallpaper.destroy(); await write(null);
+    (0,eval)(${JSON.stringify(bundle)});
+    await wallpaperUntil(()=>!AgyAnimeWallpaper.probe().loading);
+    const retained=AgyAnimeWallpaper.getSettings().source==='file' && AgyAnimeWallpaper.getSettings().enabled &&
+      !AgyAnimeWallpaper.probe().running && document.querySelector('#agy-anime-canvas').hidden &&
+      JSON.parse(localStorage.getItem('agy_anime_wallpaper_v1')).source==='file';
+    await write({blob,name:'offline.png',kind:'image',type:'image/png'}); db.close();
+    Object.defineProperty(document,'hidden',{configurable:true,value:true}); document.dispatchEvent(new Event('visibilitychange'));
+    delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));
+    await wallpaperUntil(()=>AgyAnimeWallpaper.probe().mediaLoaded);
+    return retained && AgyAnimeWallpaper.getSettings().source==='file' && document.querySelector('#agy-anime-media img').naturalWidth>0;
+  })()`);
+  await test('a stale IndexedDB connection is reopened rather than poisoning later restores', `(async () => {
+    const transaction=IDBDatabase.prototype.transaction, img=document.querySelector('#agy-anime-media img');
+    let closed=false;
+    IDBDatabase.prototype.transaction=function(...args) {
+      if(!closed && this.name==='agy_anime_wallpaper_media_v1') { closed=true; this.close(); }
+      return transaction.apply(this,args);
+    };
+    try {
+      img.dispatchEvent(new Event('error'));
+      await wallpaperUntil(()=>document.querySelector('#agy-anime-media img')!==img);
+      AgyAnimeWallpaper.setEnabled(false); AgyAnimeWallpaper.setEnabled(true);
+      await wallpaperUntil(()=>AgyAnimeWallpaper.probe().mediaLoaded);
+      return closed && document.querySelector('#agy-anime-media img').naturalWidth>0 && AgyAnimeWallpaper.getSettings().source==='file';
+    } finally { IDBDatabase.prototype.transaction=transaction; }
+  })()`);
+  await test('an active local Blob can recover even while IndexedDB reads are unavailable', `(async () => {
+    const get=IDBObjectStore.prototype.get, img=document.querySelector('#agy-anime-media img');
+    IDBObjectStore.prototype.get=function(key) {
+      if(this.name==='files') throw new DOMException('Temporarily unavailable','SecurityError');
+      return get.call(this,key);
+    };
+    try {
+      img.dispatchEvent(new Event('error'));
+      await wallpaperUntil(()=>{
+        const next=document.querySelector('#agy-anime-media img');
+        return next && next!==img && next.naturalWidth>0;
+      });
+      return AgyAnimeWallpaper.getSettings().source==='file' && !AgyAnimeWallpaper.probe().running;
+    } finally { IDBObjectStore.prototype.get=get; }
+  })()`);
+  await test('an unchanged storage notification cannot cancel a newer custom import', `(async () => {
+    const blob=await(await fetch('/fixture.png')).blob();
+    const pending=AgyAnimeWallpaper.setMediaFile(new File([blob],'new-choice.png',{type:'image/png'}));
+    window.dispatchEvent(new StorageEvent('storage',{key:'agy_anime_wallpaper_v1'}));
+    try { await pending; } catch(e) { return false; }
+    return AgyAnimeWallpaper.getSettings().source==='file' && AgyAnimeWallpaper.getSettings().media.name==='new-choice.png';
+  })()`);
+  await test('background/resume during a new import cannot restore the older custom choice over it', `(async () => {
+    const blob=await(await fetch('/fixture.png')).blob();
+    const pending=AgyAnimeWallpaper.setMediaFile(new File([blob],'resume-choice.png',{type:'image/png'}));
+    Object.defineProperty(document,'hidden',{configurable:true,value:true}); document.dispatchEvent(new Event('visibilitychange'));
+    delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));
+    await pending;
+    return AgyAnimeWallpaper.getSettings().source==='file' && AgyAnimeWallpaper.getSettings().media.name==='resume-choice.png';
+  })()`);
+  await test('choosing a preset cancels a scheduled custom-media recovery', `(async () => {
+    document.querySelector('#agy-anime-media img').dispatchEvent(new Event('error'));
+    AgyAnimeWallpaper.setPreset('shinkai_sky');
+    await new Promise(resolve=>setTimeout(resolve,1200));
+    return AgyAnimeWallpaper.getSettings().source==='preset' && !AgyAnimeWallpaper.probe().mediaLoaded &&
+      AgyAnimeWallpaper.getSettings().preset==='shinkai_sky' && !document.querySelector('#agy-anime-canvas').hidden;
+  })()`);
   await test('last user choice wins over an outstanding async file import', `(async () => {
     const blob = await (await fetch('/fixture.png')).blob();
     const pending = AgyAnimeWallpaper.setMediaFile(new File([blob], 'late.png', {type:'image/png'}));
@@ -213,16 +373,29 @@ async function test(name, expression) {
   await test('real local WebM plays muted and obeys animation speed', `(async () => {
     const canvas = document.createElement('canvas'); canvas.width=32; canvas.height=32;
     canvas.getContext('2d').fillRect(0,0,32,32);
-    const stream = canvas.captureStream(5), chunks=[];
+    const stream = canvas.captureStream(10), chunks=[];
     const recorder = new MediaRecorder(stream,{mimeType:'video/webm'});
     const recorded = new Promise(resolve => { recorder.ondataavailable=e=>chunks.push(e.data); recorder.onstop=resolve; });
-    recorder.start(); canvas.getContext('2d').fillRect(1,1,20,20);
-    await new Promise(resolve=>setTimeout(resolve,350)); recorder.stop(); await recorded;
+    recorder.start();
+    // Changing pixels over real time is essential: one black-on-black draw
+    // produces a 1ms WebM that never has a usable playback window after seeking.
+    for(let i=0;i<10;i++) {
+      canvas.getContext('2d').fillStyle='hsl('+i*30+',70%,50%)';
+      canvas.getContext('2d').fillRect(0,0,32,32);
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    recorder.stop(); await recorded;
     stream.getTracks().forEach(track=>track.stop());
     await AgyAnimeWallpaper.setMediaFile(new File(chunks,'loop.webm',{type:'video/webm'}));
     AgyAnimeWallpaper.setOptions({speed:0.5});
     const video=document.querySelector('#agy-anime-media video');
     return !!video && video.muted && video.loop && video.playsInline && video.playbackRate === 0.5;
+  })()`);
+  await test('ended video restarts muted playback even if the native loop stops', `(async () => {
+    const video=document.querySelector('#agy-anime-media video');
+    await wallpaperUntil(()=>!video.paused); video.pause(); video.dispatchEvent(new Event('ended'));
+    await wallpaperUntil(()=>!video.paused);
+    return video.loop && video.muted && video.playsInline && AgyAnimeWallpaper.getSettings().source==='file';
   })()`);
   await test('document.hidden cancels RAF and pauses video immediately', `(() => {
     Object.defineProperty(document,'hidden',{configurable:true,value:true});
@@ -230,7 +403,31 @@ async function test(name, expression) {
     const video=document.querySelector('#agy-anime-media video');
     return !AgyAnimeWallpaper.probe().running && video.paused;
   })()`);
+  await test('visibility resume restores an emptied video decoder from IndexedDB without a preset flash', `(async () => {
+    const old=document.querySelector('#agy-anime-media video'); old.removeAttribute('src'); old.load();
+    delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));
+    const retained=AgyAnimeWallpaper.getSettings().source==='file' && document.querySelector('#agy-anime-canvas').hidden && !AgyAnimeWallpaper.probe().running;
+    await wallpaperUntil(()=>{
+      const video=document.querySelector('#agy-anime-media video');
+      return video && video!==old && video.readyState>=2 && !video.paused;
+    });
+    const video=document.querySelector('#agy-anime-media video');
+    return retained && video.muted && video.loop && video.playsInline && video.playbackRate===0.5;
+  })()`);
+  await test('pageshow retries an interrupted video without changing the saved source', `(async () => {
+    const old=document.querySelector('#agy-anime-media video');
+    window.dispatchEvent(new Event('pagehide')); old.removeAttribute('src'); old.load();
+    window.dispatchEvent(new Event('pageshow'));
+    await wallpaperUntil(()=>{
+      const video=document.querySelector('#agy-anime-media video');
+      return video && video!==old && video.readyState>=2 && !video.paused;
+    });
+    return !AgyAnimeWallpaper.probe().suspended && AgyAnimeWallpaper.getSettings().source==='file' &&
+      JSON.parse(localStorage.getItem('agy_anime_wallpaper_v1')).source==='file';
+  })()`);
   await test('visibility restoration resumes the preset without a time jump', `(() => {
+    Object.defineProperty(document,'hidden',{configurable:true,value:true});
+    document.dispatchEvent(new Event('visibilitychange'));
     AgyAnimeWallpaper.setPreset('sakura_night');
     const paused=!AgyAnimeWallpaper.probe().running;
     delete document.hidden; document.dispatchEvent(new Event('visibilitychange'));

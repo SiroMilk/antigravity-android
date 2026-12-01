@@ -67,6 +67,31 @@
 .agy-cp .agy-cp-text-button { min-height: 38px; padding: 6px 9px; border: none; border-radius: 7px; background: transparent; color: var(--cp-accent); font-size: 12px; white-space: nowrap; }
 .agy-cp .agy-cp-text-button:hover:not(:disabled) { background: var(--cp-raised); }
 .agy-cp .agy-cp-danger { color: var(--cp-error); }
+.agy-cp-pro-badge { display: inline-block; vertical-align: middle; padding: 3px 6px; border: 1px solid var(--cp-border); border-radius: 5px; color: var(--cp-accent); font-size: 10px; letter-spacing: 1px; }
+.agy-cp-chat-toolbar { align-items: flex-end; }
+.agy-cp-switch-label { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 0; color: var(--cp-muted); font-size: 11px; }
+.agy-cp-switch-label select { color: var(--cp-text); font-size: 13px; }
+.agy-cp-mode-toolbar { display: flex; align-items: flex-end; gap: 12px; padding: 4px 24px; }
+.agy-cp-mode-toolbar .agy-cp-switch-label { flex: 0 1 132px; }
+.agy-cp-efforts { flex: 1; min-width: 0; }
+.agy-cp-efforts > span { display: block; margin-bottom: 4px; color: var(--cp-muted); font-size: 11px; }
+.agy-cp-efforts > div { display: flex; gap: 3px; padding: 2px; border: 1px solid var(--cp-border); border-radius: 24px; background: var(--cp-input); }
+.agy-cp-efforts button { flex: 1; min-width: 0; min-height: 40px; padding: 5px 7px; border: 1px solid transparent; border-radius: 22px; background: transparent; color: var(--cp-muted); font-size: 12px; }
+.agy-cp-efforts button[aria-pressed="true"] { background: var(--cp-accent-bg); color: var(--cp-accent); border-color: var(--cp-border); font-weight: 650; }
+.agy-cp-model-info { padding: 3px 24px; color: var(--cp-muted); font-size: 11px; }
+.agy-cp-agent-editor { flex-shrink: 0; max-height: 28vh; padding: 0 24px 8px; overflow-y: auto; }
+.agy-cp-agent-editor summary { min-height: 32px; padding: 5px 0; color: var(--cp-accent); cursor: pointer; font-size: 12px; }
+.agy-cp-agent-editor textarea { margin-top: 6px; }
+.agy-cp-reasoning { margin: 6px 0 12px; border: 1px solid var(--cp-border); border-radius: 9px; background: var(--cp-raised); color: var(--cp-muted); font-size: 12px; }
+.agy-cp-reasoning summary { min-height: 44px; padding: 11px 12px; cursor: pointer; color: var(--cp-accent); }
+.agy-cp-reasoning-text { max-height: 320px; overflow-y: auto; padding: 0 12px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agy-cp-metrics { display: block; margin-top: 10px; color: var(--cp-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.agy-cp-catalog-title { padding-top: 16px; border-top: 1px solid var(--cp-border); }
+.agy-cp-catalog-title h3 { margin-bottom: 5px; font-size: 16px; }
+.agy-cp-catalog-actions { display: flex; gap: 8px; margin-top: -10px; }
+.agy-cp-capabilities { display: flex; flex-wrap: wrap; gap: 0 16px; min-width: 0; margin: 0; padding: 8px 12px 12px; border: 1px solid var(--cp-border); border-radius: 9px; }
+.agy-cp-capabilities legend { padding: 0 4px; font-size: 12px; }
+.agy-cp-capabilities > p { flex-basis: 100%; }
 .agy-cp-messages { flex: 1; min-height: 100px; padding: 20px 24px 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .agy-cp-empty { display: flex; align-items: flex-start; justify-content: center; flex-direction: column; gap: 14px; max-width: 420px; min-height: 100%; margin: 0 auto; padding: 28px 4px; }
 .agy-cp-empty-icon { color: var(--cp-accent); font-size: 36px; line-height: 1; }
@@ -137,6 +162,13 @@
   .agy-cp-nav { padding-right: 16px; padding-left: 16px; }
   .agy-cp-local-note { max-width: 98px; font-size: 10px; text-align: right; }
   .agy-cp-chat-toolbar { padding: 12px 16px 6px; }
+  .agy-cp-chat-toolbar { flex-wrap: wrap; gap: 8px; }
+  .agy-cp-chat-toolbar .agy-cp-switch-label { flex-basis: calc(50% - 4px); }
+  .agy-cp-mode-toolbar { padding-right: 16px; padding-left: 16px; gap: 8px; flex-wrap: wrap; }
+  .agy-cp-mode-toolbar .agy-cp-switch-label { flex: 0 0 96px; }
+  .agy-cp-efforts button { min-height: 44px; padding-right: 4px; padding-left: 4px; font-size: 11px; }
+  .agy-cp-agent-editor, .agy-cp-model-info { padding-right: 16px; padding-left: 16px; }
+  .agy-cp input, .agy-cp textarea, .agy-cp select { font-size: 16px; }
   .agy-cp-history-row { padding-right: 16px; padding-left: 16px; gap: 5px; }
   .agy-cp-messages { padding-right: 16px; padding-left: 16px; }
   .agy-cp-composer { padding-right: 16px; padding-left: 16px; }
@@ -148,5 +180,10 @@
   .agy-cp-form-grid { gap: 14px 10px; }
   .agy-cp-user { margin-left: 6%; }
   .agy-cp-launcher { right: 12px; bottom: calc(100px + env(safe-area-inset-bottom)); }
+}
+@media (max-height: 620px) {
+  .agy-cp-chat-panel { overflow-y: auto; }
+  .agy-cp-chat-panel > * { flex-shrink: 0; }
+  .agy-cp-messages { flex: 1 0 140px; }
 }
 @media (prefers-reduced-motion: reduce) { .agy-cp:not([hidden]) .agy-cp-drawer { animation: none; } }

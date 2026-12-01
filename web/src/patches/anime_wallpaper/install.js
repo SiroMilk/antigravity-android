@@ -29,7 +29,7 @@ function resizeStage(force) {
   }
 }
 function ensureScene() {
-  if (state.media || !settings.enabled || !state.context) return;
+  if (settings.source !== 'preset' || state.media || !settings.enabled || !state.context) return;
   resizeStage(false);
   if (state.scene && state.sceneId === settings.preset) return;
   releaseScene();
@@ -47,7 +47,7 @@ function paintStill() {
   catch (error) { state.renderFailed = true; setStatus('The scene could not render. Try another preset.', true); }
 }
 function shouldAnimate() {
-  return settings.enabled && !state.destroyed && !doc.hidden && !state.suspended && !state.reducedMotion && !state.media && !!state.scene && !state.renderFailed;
+  return settings.source === 'preset' && settings.enabled && !state.destroyed && !doc.hidden && !state.suspended && !state.reducedMotion && !state.media && !!state.scene && !state.renderFailed;
 }
 function renderFrame(now) {
   state.raf = 0;
@@ -84,15 +84,59 @@ function syncMotion() {
   } else stopFrames();
   updatePanelStatus();
 }
+function repairWallpaperDom() {
+  if (!state.installed || state.destroyed || !doc.body) return;
+  var html = doc.documentElement;
+  // Theme renders may replace className/cssText. Repair only our own properties,
+  // and only when different: unconditional writes would feed theme observers.
+  ['agy-anime-enabled', 'agy-anime-glass'].forEach(function (name, index) {
+    var enabled = settings.enabled && (!index || settings.glass);
+    if (html.classList.contains(name) !== enabled) html.classList.toggle(name, enabled);
+  });
+  var variables = { '--agy-anime-opacity': String(settings.opacity), '--agy-anime-dim': String(settings.dim), '--agy-anime-blur': settings.blur + 'px' };
+  Object.keys(variables).forEach(function (name) {
+    if (html.style.getPropertyValue(name) !== variables[name]) html.style.setProperty(name, variables[name]);
+  });
+  if (state.stage.parentNode !== doc.body) doc.body.insertBefore(state.stage, doc.body.firstChild);
+  if (state.visual.parentNode !== state.stage) state.stage.appendChild(state.visual);
+  if (state.canvas.parentNode !== state.visual) state.visual.appendChild(state.canvas);
+  if (state.mediaHost.parentNode !== state.visual) state.visual.appendChild(state.mediaHost);
+  if (state.dimLayer.parentNode !== state.stage) state.stage.appendChild(state.dimLayer);
+  if (state.media) {
+    if (state.media.element.parentNode !== state.mediaHost) state.mediaHost.appendChild(state.media.element);
+    if (state.media.frozenCanvas && state.media.frozenCanvas.parentNode !== state.mediaHost) state.mediaHost.appendChild(state.media.frozenCanvas);
+  }
+  [state.fab, state.panel].forEach(function (element) {
+    if (element && element.parentNode !== doc.body) doc.body.appendChild(element);
+  });
+  function hidden(element, value) { if (element.hidden !== value) element.hidden = value; }
+  hidden(state.stage, !settings.enabled); hidden(state.visual, false); hidden(state.dimLayer, false);
+  hidden(state.canvas, settings.source !== 'preset' || !!state.media); hidden(state.mediaHost, !state.media);
+}
+function observeWallpaperDom() {
+  if (!window.MutationObserver) return;
+  var body;
+  var observer = new window.MutationObserver(function () {
+    if (state.destroyed) return;
+    if (body !== doc.body) observe();
+    repairWallpaperDom();
+  });
+  function observe() {
+    observer.disconnect(); body = doc.body;
+    observer.observe(doc.documentElement, { attributes: true, attributeFilter: ['class', 'style'], childList: true });
+    if (body) observer.observe(body, { attributes: true, attributeFilter: ['class'], childList: true });
+    [state.stage, state.visual, state.mediaHost].forEach(function (element) {
+      observer.observe(element, { childList: true, attributes: true, attributeFilter: ['hidden'] });
+    });
+    [state.canvas, state.dimLayer].forEach(function (element) {
+      observer.observe(element, { attributes: true, attributeFilter: ['hidden'] });
+    });
+  }
+  observe(); state.disposers.push(function () { observer.disconnect(); });
+}
 function applySettings() {
   if (!state.installed || state.destroyed) return;
-  var html = doc.documentElement;
-  html.classList.toggle('agy-anime-enabled', settings.enabled);
-  html.classList.toggle('agy-anime-glass', settings.enabled && settings.glass);
-  html.style.setProperty('--agy-anime-opacity', String(settings.opacity));
-  html.style.setProperty('--agy-anime-dim', String(settings.dim));
-  html.style.setProperty('--agy-anime-blur', settings.blur + 'px');
-  state.stage.hidden = !settings.enabled;
+  repairWallpaperDom();
   if (!settings.enabled) {
     stopFrames(); releaseActiveMedia(); releaseScene();
     state.canvas.width = state.canvas.height = 1;
@@ -100,19 +144,17 @@ function applySettings() {
   }
   if (state.media && (settings.source === 'preset' || state.media.key !== selectionKey())) releaseActiveMedia();
   resizeStage(false);
-  if (state.media) releaseScene();
-  else {
+  if (settings.source === 'preset') {
     ensureScene(); paintStill();
-    if (settings.source !== 'preset') restoreMedia();
-  }
-  state.canvas.hidden = !!state.media;
+  } else { releaseScene(); restoreMedia(); }
+  state.canvas.hidden = settings.source !== 'preset' || !!state.media;
   state.mediaHost.hidden = !state.media;
   syncMotion(); syncPanel();
 }
 function setPreset(id) {
   if (!isPreset(id)) throw new RangeError('Unknown anime preset: ' + String(id));
   if (state.destroyed) return copySettings(settings);
-  cancelPendingMedia(); state.restoringKey = ''; state.failedMediaKey = '';
+  cancelPendingMedia(); resetMediaRecovery();
   settings.preset = id; settings.source = 'preset'; settings.media = null; settings.enabled = true;
   state.renderFailed = false; releaseScene(); setStatus('');
   applySettings(); announceChange(true); return copySettings(settings);
@@ -121,7 +163,7 @@ function setEnabled(enabled) {
   if (state.destroyed) return copySettings(settings);
   settings.enabled = !!enabled;
   if (!settings.enabled) { cancelPendingMedia(); state.restoringKey = ''; }
-  else state.failedMediaKey = '';
+  else resetMediaRecovery();
   applySettings(); announceChange(true); return copySettings(settings);
 }
 function setOptions(options) {
@@ -132,6 +174,20 @@ function setOptions(options) {
   });
   settings = sanitizeSettings(next);
   applySettings(); announceChange(false); return copySettings(settings);
+}
+function resumeWallpaper() {
+  if (state.destroyed) return;
+  // Only restart background restoration, never a newer user import. An old
+  // IndexedDB/decoder promise may otherwise remain stuck after WebView resume.
+  if (state.restoringKey && !state.selectingMedia) cancelPendingMedia();
+  resetMediaRecovery();
+  var record = state.media;
+  if (record && settings.source !== 'preset') {
+    var element = record.element;
+    if (record.kind === 'video' ? (element.error || !element.getAttribute('src') || element.readyState === 0) :
+        (!record.frozen && (!element.getAttribute('src') || (element.complete && !element.naturalWidth)))) record.needsRecovery = true;
+  }
+  applySettings();
 }
 function install() {
   if (state.installed || state.destroyed || !doc.body) return;
@@ -144,23 +200,26 @@ function install() {
   var dim = doc.createElement('div'); dim.className = 'agy-anime-dim';
   visual.appendChild(canvas); visual.appendChild(media); stage.appendChild(visual); stage.appendChild(dim);
   doc.body.insertBefore(stage, doc.body.firstChild);
-  state.stage = stage; state.visual = visual; state.canvas = canvas; state.mediaHost = media;
+  state.stage = stage; state.visual = visual; state.canvas = canvas; state.mediaHost = media; state.dimLayer = dim;
   if (state.media) media.appendChild(state.media.element);
   state.context = canvas.getContext('2d', { alpha: false });
   if (!state.context) setStatus('Canvas effects are not supported. You can still choose custom media.', true);
   try { if (window.navigator.connection && window.navigator.connection.saveData) state.quality = 0.7; } catch (e) {}
   createFloatingButton();
+  observeWallpaperDom();
   listen(doc, 'visibilitychange', function () {
-    if (doc.hidden) persistSettings(true);
-    if (!doc.hidden && settings.enabled && settings.source !== 'preset' && !state.media) applySettings();
-    else syncMotion();
+    if (doc.hidden) {
+      persistSettings(true); window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0; syncMotion();
+    } else { state.suspended = false; resumeWallpaper(); }
   });
-  listen(window, 'pagehide', function () { state.suspended = true; persistSettings(true); syncMotion(); });
+  listen(window, 'pagehide', function () {
+    state.suspended = true; persistSettings(true);
+    window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0; syncMotion();
+  });
   listen(window, 'pageshow', function () {
-    state.suspended = false;
-    if (settings.enabled && settings.source !== 'preset' && !state.media) applySettings();
-    else syncMotion();
+    state.suspended = false; resumeWallpaper();
   });
+  listen(window, 'online', resumeWallpaper);
   function resized() {
     positionFloatingButton();
     window.clearTimeout(state.resizeTimer);
@@ -183,8 +242,10 @@ function install() {
   }
   listen(window, 'storage', function (event) {
     if (event.key !== STORAGE_KEY && event.key !== null) return;
-    cancelPendingMedia(); state.restoringKey = ''; state.failedMediaKey = '';
-    settings = readSettings(); applySettings();
+    var next = readSettings(settings);
+    if (JSON.stringify(next) === JSON.stringify(settings)) return;
+    cancelPendingMedia(); resetMediaRecovery();
+    settings = next; applySettings();
   });
   applySettings();
   if (state.wantPanel) { state.wantPanel = false; openPanel(); }

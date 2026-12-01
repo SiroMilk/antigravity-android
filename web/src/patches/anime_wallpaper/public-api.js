@@ -14,7 +14,7 @@ window.AgyAnimeWallpaper = {
   clearMedia: clearSavedMedia,
   getSettings: function () { return copySettings(settings); },
   getPresets: function () { return copySettings(PRESETS); },
-  resumeMedia: syncMediaPlayback,
+  resumeMedia: resumeWallpaper,
   destroy: destroy,
   probe: function () {
     return {
@@ -24,7 +24,9 @@ window.AgyAnimeWallpaper = {
       drawMs: Math.round(state.averageDrawMs * 100) / 100,
       width: state.width, height: state.height, dpr: state.dpr, quality: state.quality,
       mediaLoaded: !!state.media, loading: !!state.pendingMedia || !!state.restoringKey,
-      playbackBlocked: state.playbackBlocked
+      playbackBlocked: state.playbackBlocked,
+      recovering: !!state.mediaRetryTimer || !!state.restoringKey || !!(state.media && state.media.needsRecovery),
+      mediaError: state.mediaError
     };
   }
 };

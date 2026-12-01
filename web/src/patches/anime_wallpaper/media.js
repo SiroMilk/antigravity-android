@@ -41,7 +41,11 @@ function openMediaDB() {
       var db = request.result;
       if (done || state.destroyed) { db.close(); if (!done) fail(abortError()); return; }
       done = true; window.clearTimeout(timer); state.db = db;
-      db.onversionchange = function () { db.close(); state.db = null; state.dbPromise = null; };
+      function forgetConnection() {
+        if (state.db === db) { state.db = null; state.dbPromise = null; }
+      }
+      db.onversionchange = function () { db.close(); forgetConnection(); };
+      db.onclose = forgetConnection;
       resolve(db);
     };
   });
@@ -49,7 +53,7 @@ function openMediaDB() {
   state.dbPromise = state.dbPromise.catch(function (error) { state.dbPromise = null; throw error; });
   return state.dbPromise;
 }
-function mediaDBAction(action, value) {
+function mediaDBAction(action, value, reopened) {
   return openMediaDB().then(function (db) {
     if (state.destroyed) throw abortError();
     return new Promise(function (resolve, reject) {
@@ -63,7 +67,15 @@ function mediaDBAction(action, value) {
         tx.onerror = tx.onabort = function () {
           reject(new Error('Media could not be saved/read. Free some storage, or choose a smaller file.'));
         };
-      } catch (error) { reject(error); }
+      } catch (error) {
+        // WebView can close a connection while suspended. Do not keep returning
+        // the same stale db/resolved dbPromise on every subsequent retry.
+        if (!reopened && (error.name === 'InvalidStateError' || error.name === 'NotFoundError')) {
+          db.close();
+          if (state.db === db) { state.db = null; state.dbPromise = null; }
+          resolve(mediaDBAction(action, value, true));
+        } else reject(error);
+      }
     });
   });
 }
@@ -76,8 +88,10 @@ function queueMediaWrite(action, value, token) {
   return operation;
 }
 function disposeMedia(record) {
-  if (!record) return;
+  if (!record || record.disposed) return;
   record.disposed = true;
+  (record.disposers || []).forEach(function (dispose) { dispose(); });
+  record.disposers = []; record.blob = null;
   if (record.element) {
     record.element.onload = record.element.onerror = null;
     if (record.kind === 'video') record.element.pause();
@@ -94,13 +108,20 @@ function disposeMedia(record) {
 function releaseActiveMedia() {
   disposeMedia(state.media); state.media = null; state.playbackBlocked = false;
 }
-function loadMedia(url, kind, objectUrl, token) {
+function loadMedia(url, kind, objectUrl, token, blob) {
   return new Promise(function (resolve, reject) {
     var element = doc.createElement(kind === 'video' ? 'video' : 'img');
-    var record = { element: element, kind: kind, url: url, objectUrl: objectUrl, frozen: false, frozenCanvas: null, disposed: false };
+    var record = { element: element, kind: kind, url: url, objectUrl: objectUrl, blob: blob || null,
+      frozen: false, thawing: false, frozenCanvas: null, disposed: false, needsRecovery: false, disposers: [] };
     var settled = false;
     var readyEvent = kind === 'video' ? 'loadeddata' : 'load';
-    var timer = window.setTimeout(function () { finish(new Error('Media did not load. Check its URL, format and connection.')); }, 20000);
+    function timedOut() {
+      // A background decoder is allowed to sleep; its deadline is not a reason
+      // to discard the user's saved selection when Android resumes the app.
+      if (doc.hidden || state.suspended) { timer = window.setTimeout(timedOut, 20000); return; }
+      finish(new Error('Media did not load. Check its URL, format and connection.'));
+    }
+    var timer = window.setTimeout(timedOut, 20000);
     function cleanup() {
       window.clearTimeout(timer);
       element.removeEventListener(readyEvent, loaded); element.removeEventListener('error', failed);
@@ -132,15 +153,61 @@ function loadMedia(url, kind, objectUrl, token) {
   });
 }
 function selectionKey() { return settings.source + ':' + JSON.stringify(settings.media); }
+function resetMediaRecovery() {
+  window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0;
+  state.mediaRetryCount = 0; state.mediaError = '';
+}
+function scheduleMediaRecovery(message) {
+  if (state.destroyed || !settings.enabled || settings.source === 'preset') return;
+  state.mediaError = message;
+  setStatus(message + ' Your custom selection is kept; it will retry on resume or when available.', true);
+  // Bounded foreground backoff, never a hidden-tab polling loop. Lifecycle and
+  // online events grant a fresh retry budget even after all attempts fail.
+  if (state.mediaRetryTimer || doc.hidden || state.suspended || state.mediaRetryCount >= 5) return;
+  var key = selectionKey(), delay = Math.min(16000, 1000 * Math.pow(2, state.mediaRetryCount++));
+  state.mediaRetryTimer = window.setTimeout(function () {
+    state.mediaRetryTimer = 0;
+    if (!state.destroyed && key === selectionKey()) restoreMedia();
+  }, delay);
+}
 function mountMedia(record) {
   releaseActiveMedia();
+  resetMediaRecovery(); setStatus('');
   record.key = selectionKey(); state.media = record; state.restoringKey = '';
   if (state.mediaHost) state.mediaHost.appendChild(record.element);
-  record.element.onerror = function () {
-    if (state.media !== record || record.disposed || (record.kind === 'image' && !record.element.getAttribute('src'))) return;
-    setStatus('Media playback failed. Showing your offline scene instead.', true);
-    state.failedMediaKey = record.key; releaseActiveMedia(); applySettings();
-  };
+  function active() { return state.media === record && !record.disposed; }
+  function on(type, handler) {
+    record.element.addEventListener(type, handler);
+    record.disposers.push(function () { record.element.removeEventListener(type, handler); });
+  }
+  function failed(event) {
+    if (!active() || (record.kind === 'image' && record.frozen && !record.element.getAttribute('src'))) return;
+    if (event.type === 'emptied' && record.element.readyState > 0) return;
+    if (event.type === 'stalled' && record.element.readyState >= 3 && !record.element.paused) return;
+    record.needsRecovery = true; record.thawing = false;
+    // Keep the current frame/snapshot and its Blob URL alive until a replacement
+    // has actually decoded. A transient decoder error is NOT a preset choice.
+    scheduleMediaRecovery('Custom media playback was interrupted.');
+  }
+  function ready() {
+    if (!active()) return;
+    if (record.kind === 'video' && (record.element.error || record.element.readyState < 2)) return;
+    if (record.needsRecovery) { record.needsRecovery = false; resetMediaRecovery(); setStatus(''); }
+    if (record.kind === 'image' && record.thawing) {
+      record.thawing = false; record.frozen = false; record.element.hidden = false;
+      if (record.frozenCanvas) record.frozenCanvas.hidden = true;
+      if (!settings.enabled || doc.hidden || state.suspended || state.reducedMotion) freezeImage(record);
+    }
+  }
+  on('error', failed);
+  if (record.kind === 'video') {
+    on('stalled', failed); on('emptied', failed); on('loadeddata', ready); on('playing', ready); on('timeupdate', ready);
+    on('ended', function () {
+      if (!active()) return;
+      try { record.element.currentTime = 0; } catch (e) { /* Resume can reload an empty decoder. */ }
+      syncMediaPlayback();
+    });
+  } else on('load', ready);
 }
 function freezeImage(record) {
   if (record.frozen || !record.element.naturalWidth || !state.width || !state.mediaHost) return;
@@ -152,6 +219,7 @@ function freezeImage(record) {
   }
   // Never read pixels or export this canvas; cross-origin images may taint it.
   var c = snapshot.getContext('2d');
+  if (!c) return;
   c.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
   c.clearRect(0, 0, w, h);
   var scale = Math.max(w / record.element.naturalWidth, h / record.element.naturalHeight);
@@ -160,7 +228,7 @@ function freezeImage(record) {
   catch (e) { return; }
   snapshot.className = 'agy-anime-media-element'; snapshot.hidden = false;
   if (!snapshot.parentNode) state.mediaHost.appendChild(snapshot);
-  record.frozenCanvas = snapshot; record.frozen = true;
+  record.frozenCanvas = snapshot; record.frozen = true; record.thawing = false;
   record.element.hidden = true; record.element.removeAttribute('src');
 }
 function syncMediaPlayback() {
@@ -168,29 +236,27 @@ function syncMediaPlayback() {
   if (!record || record.disposed) return;
   var paused = !settings.enabled || doc.hidden || state.suspended || state.reducedMotion;
   if (record.kind === 'video') {
+    var playRequest = record.playRequest = (record.playRequest || 0) + 1;
     record.element.playbackRate = settings.speed;
     if (paused) { record.element.pause(); return; }
-    var attempt = record.element.play();
+    if (record.element.error || !record.element.getAttribute('src')) return;
+    var attempt;
+    try { attempt = record.element.play(); }
+    catch (e) { state.playbackBlocked = true; updatePanelStatus(); return; }
     if (attempt && attempt.then) attempt.then(function () {
-      if (state.media !== record) return;
+      if (state.media !== record || record.playRequest !== playRequest) return;
       state.playbackBlocked = false;
       // A visibility event may have arrived before play() settled.
       if (!settings.enabled || doc.hidden || state.suspended || state.reducedMotion) record.element.pause();
       updatePanelStatus();
     }).catch(function () {
-      if (state.media === record && !doc.hidden && settings.enabled && !state.suspended && !state.reducedMotion) {
+      if (state.media === record && record.playRequest === playRequest && !doc.hidden && settings.enabled && !state.suspended && !state.reducedMotion) {
         state.playbackBlocked = true; updatePanelStatus();
       }
     });
   } else if (paused) freezeImage(record);
-  else if (record.frozen) {
-    record.frozen = false;
-    record.element.onload = function () {
-      if (state.media !== record || record.disposed) return;
-      record.element.hidden = false;
-      if (record.frozenCanvas) record.frozenCanvas.hidden = true;
-      if (doc.hidden || state.suspended || state.reducedMotion) freezeImage(record);
-    };
+  else if (record.frozen && !record.thawing && !record.needsRecovery) {
+    record.thawing = true;
     record.element.src = record.url;
   }
 }
@@ -203,19 +269,26 @@ function setMediaFile(file) {
     kind = mediaKind(file.name || '', file.type);
   } catch (error) { return Promise.reject(error); }
   cancelPendingMedia();
-  var token = state.mediaRequest;
+  var token = state.mediaRequest; state.selectingMedia = token;
   var record;
-  return loadMedia(URL.createObjectURL(file), kind, true, token).then(function (loaded) {
+  return loadMedia(URL.createObjectURL(file), kind, true, token, file).then(function (loaded) {
     record = loaded;
     return queueMediaWrite('put', { blob: file, name: (file.name || 'Anime media').slice(0, 180), kind: kind, type: file.type }, token);
   }).then(function () {
     if (token !== state.mediaRequest || state.destroyed) throw abortError();
     settings.source = 'file'; settings.enabled = true;
     settings.media = { name: (file.name || 'Anime media').slice(0, 180), kind: kind, type: file.type, url: '', updated: Date.now() };
-    state.failedMediaKey = ''; mountMedia(record); record = null;
+    state.selectingMedia = 0; mountMedia(record); record = null;
+    try {
+      var storage = window.navigator.storage;
+      if (storage && typeof storage.persist === 'function') storage.persist().catch(function () {});
+    } catch (e) { /* Best effort; persisted() is not guaranteed by the host. */ }
     setStatus('Saved on this device. Your media will be here after reload.');
     applySettings(); announceChange(true); return copySettings(settings);
-  }).catch(function (error) { if (record) disposeMedia(record); throw error; });
+  }).catch(function (error) {
+    if (state.selectingMedia === token) state.selectingMedia = 0;
+    if (record) disposeMedia(record); throw error;
+  });
 }
 function setMediaUrl(value, requestedKind) {
   if (state.destroyed) return Promise.reject(abortError());
@@ -225,27 +298,35 @@ function setMediaUrl(value, requestedKind) {
     kind = requestedKind === 'video' || requestedKind === 'image' ? requestedKind : (/\.(mp4|webm)$/i.test(new URL(url).pathname) ? 'video' : 'image');
   } catch (error) { return Promise.reject(error); }
   cancelPendingMedia();
-  var token = state.mediaRequest;
+  var token = state.mediaRequest; state.selectingMedia = token;
   return loadMedia(url, kind, false, token).then(function (record) {
     if (token !== state.mediaRequest || state.destroyed) { disposeMedia(record); throw abortError(); }
     settings.source = 'url'; settings.enabled = true;
     settings.media = { name: 'Online ' + (kind === 'video' ? 'video' : 'image'), kind: kind, type: '', url: url, updated: Date.now() };
-    state.failedMediaKey = ''; mountMedia(record);
+    state.selectingMedia = 0; mountMedia(record);
     setStatus('URL saved. Online media still needs a connection; local files work offline.');
     applySettings(); announceChange(true); return copySettings(settings);
-  });
+  }).catch(function (error) { if (state.selectingMedia === token) state.selectingMedia = 0; throw error; });
 }
 function restoreMedia() {
   var key = selectionKey();
-  if (state.restoringKey === key || state.failedMediaKey === key || !settings.media || !settings.enabled || doc.hidden || state.suspended) return;
+  if (state.restoringKey === key || state.mediaRetryTimer || state.selectingMedia || !settings.media ||
+      settings.source === 'preset' || !settings.enabled || doc.hidden || state.suspended || state.destroyed ||
+      (state.media && state.media.key === key && !state.media.needsRecovery)) return;
   cancelPendingMedia(); state.restoringKey = key;
   var token = state.mediaRequest, meta = copySettings(settings.media), source = settings.source;
-  var operation = source === 'file' ? mediaDBAction('get') : Promise.resolve(null);
+  var retained = state.media && state.media.key === key ? state.media.blob : null;
+  var operation = source === 'file' ? mediaDBAction('get').catch(function (error) {
+    if (retained) return { blob: retained, name: meta.name };
+    throw error;
+  }) : Promise.resolve(null);
   operation.then(function (saved) {
     if (token !== state.mediaRequest || state.destroyed) throw abortError();
     if (source === 'file') {
+      if ((!saved || !(saved.blob instanceof Blob)) && retained) saved = { blob: retained, name: meta.name };
       if (!saved || !(saved.blob instanceof Blob)) throw new Error('Saved media is missing. Please choose the file again.');
-      return loadMedia(URL.createObjectURL(saved.blob), mediaKind(saved.name || meta.name, saved.blob.type), true, token);
+      var kind = mediaKind(saved.name || meta.name, saved.blob.type);
+      return loadMedia(URL.createObjectURL(saved.blob), kind, true, token, saved.blob);
     }
     return loadMedia(validateMediaUrl(meta.url), meta.kind, false, token);
   }).then(function (record) {
@@ -253,9 +334,8 @@ function restoreMedia() {
     mountMedia(record); applySettings();
   }).catch(function (error) {
     if (token !== state.mediaRequest || state.destroyed || error.name === 'AbortError') return;
-    state.restoringKey = ''; state.failedMediaKey = key;
-    setStatus(error.message + ' Showing the offline scene instead.', true);
-    applySettings();
+    state.restoringKey = '';
+    scheduleMediaRecovery(error.message);
   });
 }
 function clearSavedMedia() {

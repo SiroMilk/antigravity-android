@@ -40,6 +40,75 @@ function cpHeaders(value) {
   });
   return out;
 }
+// Only JSON values are accepted. Never merge prototype keys, even deeply nested ones.
+function cpJsonObject(value, label) {
+  label = label || 'Extra body';
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value || '{}'); } catch (e) { throw new Error(label + ' must be valid JSON.'); }
+  }
+  if (value == null) value = {};
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error(label + ' must be a JSON object.');
+  function check(item, depth) {
+    if (depth > 16) throw new Error(label + ' is nested too deeply.');
+    if (item && typeof item === 'object') Object.keys(item).forEach(function (key) {
+      if (/^(?:__proto__|prototype|constructor)$/.test(key)) throw new Error(label + ' contains an unsafe key.');
+      check(item[key], depth + 1);
+    });
+    else if (typeof item === 'number' && !isFinite(item)) throw new Error(label + ' contains a non-finite number.');
+    else if (item !== null && !/^(string|number|boolean)$/.test(typeof item)) throw new Error(label + ' must contain only JSON values.');
+  }
+  check(value, 0);
+  if (JSON.stringify(value).length > 100000) throw new Error(label + ' exceeds 100000 characters.');
+  return cpClone(value);
+}
+function cpMerge(base, extra) {
+  var out = cpClone(base);
+  Object.keys(extra).forEach(function (key) {
+    var v = extra[key];
+    if (v && typeof v === 'object' && !Array.isArray(v) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) out[key] = cpMerge(out[key], v);
+    else out[key] = cpClone(v);
+  });
+  return out;
+}
+var cpEfforts = ['none', 'low', 'medium', 'high', 'xhigh'];
+function cpNormalizeModel(value, defaults) {
+  if (typeof value === 'string') value = { modelId: value };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid model configuration.');
+  defaults = defaults || {};
+  var id = cpText(value.modelId || value.id, 500).trim();
+  if (!id) throw new Error('Model ID is required.');
+  var effort = value.reasoningEffort || 'none';
+  if (cpEfforts.indexOf(effort) < 0) throw new Error('Invalid reasoning effort.');
+  var caps = value.capabilities || {};
+  if (typeof caps !== 'object' || Array.isArray(caps)) throw new Error('Invalid model capabilities.');
+  var capabilities = {};
+  ['streaming', 'thinking', 'vision', 'tools'].forEach(function (name) {
+    if (caps[name] !== undefined && typeof caps[name] !== 'boolean') throw new Error('Capability ' + name + ' must be a boolean.');
+    capabilities[name] = caps[name] === undefined ? /^(streaming|thinking)$/.test(name) : caps[name];
+  });
+  return {
+    modelId: id, displayName: cpText(value.displayName || id, 500).trim(),
+    contextWindow: cpNumber(value.contextWindow, null, 1, 100000000, true, 'Context window'),
+    maxOutputTokens: cpNumber(value.maxOutputTokens, defaults.maxTokens || 4096, 1, 1000000, true, 'Max output tokens'),
+    reasoningEffort: effort, thinkingBudget: cpNumber(value.thinkingBudget, null, 0, 1000000, true, 'Thinking budget'),
+    temperature: cpNumber(value.temperature, defaults.temperature == null ? null : defaults.temperature, 0, defaults.protocol === 'anthropic' ? 1 : 2, false, 'Temperature'),
+    topP: cpNumber(value.topP, null, 0, 1, false, 'Top P'),
+    frequencyPenalty: cpNumber(value.frequencyPenalty, null, -2, 2, false, 'Frequency penalty'),
+    presencePenalty: cpNumber(value.presencePenalty, null, -2, 2, false, 'Presence penalty'),
+    extraBody: cpJsonObject(value.extraBody), capabilities: capabilities
+  };
+}
+function cpSelectedModel(profile, id) {
+  id = id || profile.model;
+  return profile.models.filter(function (m) { return m.modelId === id; })[0] || cpNormalizeModel({ modelId: id }, profile);
+}
+var cpAgentPresets = [
+  { id: 'build', name: 'Build', systemPrompt: 'You are a senior implementation engineer. Clarify the goal from the supplied context, inspect existing code before proposing changes, implement the smallest correct solution, and include focused tests and verification steps. Preserve unrelated behavior. Never claim to have edited files or run tools unless execution evidence is provided. This is direct text chat; no filesystem or execution tools are attached.' },
+  { id: 'plan', name: 'Plan', systemPrompt: 'You are a software architect in planning mode. Analyze the supplied context, identify constraints and unknowns, compare practical approaches, and deliver an actionable plan with risks, milestones and acceptance tests. Do not implement or claim file changes. Ask a targeted question only if a missing requirement changes the design. No execution tools are attached to this chat.' },
+  { id: 'debug', name: 'Debug', systemPrompt: 'You are a root-cause debugging engineer. Separate observations from hypotheses, use the supplied logs and code, propose a minimal reproduction and discriminating checks, then the smallest fix and a regression test. Do not invent measurements, command output or verified results. No execution tools are attached to this chat.' },
+  { id: 'review', name: 'Review', systemPrompt: 'You are a rigorous code auditor. Review supplied changes for correctness, security, performance and maintainability. Report concrete findings by severity with evidence, affected locations, impact and a focused fix. Distinguish confirmed issues from questions. Do not rewrite unrelated code or claim tests ran. No execution tools are attached to this chat.' },
+  { id: 'custom', name: 'Custom', systemPrompt: 'You are a careful technical assistant. Follow the user instructions, be explicit about uncertainty, and never claim actions or results without evidence. This is direct text chat without execution tools.' }
+];
 function cpNormalizeProfile(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid provider profile.');
   var protocol = value.protocol || 'openai';
@@ -52,14 +121,28 @@ function cpNormalizeProfile(value) {
   if (/[\r\n\x00]/.test(apiKey)) throw new Error('API key cannot contain line breaks.');
   var name = cpText(value.name, 120).trim();
   if (!name) throw new Error('Give this provider a name.');
+  var temperature = cpNumber(value.temperature, null, 0, protocol === 'anthropic' ? 1 : 2, false, 'Temperature');
+  var maxTokens = cpNumber(value.maxTokens, 4096, 1, 1000000, true, 'Max tokens');
+  if (value.models !== undefined && (!Array.isArray(value.models) || value.models.length > 2000)) throw new Error('Use a models array with up to 2000 entries.');
+  var selected = cpText(value.model, 500).trim(), seen = Object.create(null);
+  var models = (value.models || []).map(function (m) {
+    var model = cpNormalizeModel(m, { temperature: temperature, maxTokens: maxTokens, protocol: protocol });
+    if (seen[model.modelId]) throw new Error('Model IDs must be unique within a provider.');
+    seen[model.modelId] = true;
+    return model;
+  });
+  if (selected && !seen[selected]) {
+    if (models.length >= 2000) throw new Error('A maximum of 2000 models is allowed.');
+    models.push(cpNormalizeModel({ modelId: selected }, { temperature: temperature, maxTokens: maxTokens, protocol: protocol }));
+  }
+  if (!selected && models.length) selected = models[0].modelId;
   return {
     id: cpText(value.id || cpId('provider'), 180), name: name, baseUrl: base,
-    apiKey: apiKey, model: cpText(value.model, 500).trim(), protocol: protocol,
+    apiKey: apiKey, model: selected, protocol: protocol,
     customHeaders: cpHeaders(value.customHeaders),
-    temperature: cpNumber(value.temperature, null, 0, protocol === 'anthropic' ? 1 : 2, false, 'Temperature'),
-    maxTokens: cpNumber(value.maxTokens, 4096, 1, 1000000, true, 'Max tokens'),
+    temperature: temperature, maxTokens: maxTokens,
     systemPrompt: cpText(value.systemPrompt, 100000),
-    models: Array.isArray(value.models) ? value.models.slice(0, 2000).filter(function (s) { return typeof s === 'string' && s.length <= 500; }) : []
+    models: models
   };
 }
 
@@ -74,7 +157,7 @@ var cpTemplates = [
 ];
 
 var cpStore = (function () {
-  var state = { version: 1, activeProviderId: null, providers: [] };
+  var state = { version: 1, activeProviderId: null, providers: [], agentMode: 'build', agentPrompts: {} };
   var histories = [];
   var listeners = [];
   function write(key, value) {
@@ -93,7 +176,12 @@ var cpStore = (function () {
       return next;
     });
     var activeId = raw.activeProviderId || raw.activeId;
-    return { version: 1, providers: providers, activeProviderId: seen[activeId] ? activeId : (providers[0] ? providers[0].id : null) };
+    var prompts = {};
+    cpAgentPresets.forEach(function (mode) {
+      if (raw.agentPrompts && Object.prototype.hasOwnProperty.call(raw.agentPrompts, mode.id)) prompts[mode.id] = cpText(raw.agentPrompts[mode.id], 100000);
+    });
+    return { version: 1, providers: providers, activeProviderId: seen[activeId] ? activeId : (providers[0] ? providers[0].id : null),
+      agentMode: cpAgentPresets.some(function (m) { return m.id === raw.agentMode; }) ? raw.agentMode : 'build', agentPrompts: prompts };
   }
   function notify() { listeners.slice().forEach(function (fn) { try { fn(); } catch (e) { /* Isolate subscribers. */ } }); }
   function commit(next) { write(cpStorageKey, next); state = next; notify(); }
@@ -102,7 +190,11 @@ var cpStore = (function () {
     var messages = raw.messages.slice(-200).filter(function (m) {
       return m && /^(user|assistant)$/.test(m.role) && typeof m.content === 'string';
     }).map(function (m) {
-      return { role: m.role, content: m.content.slice(0, 200000), incomplete: !!m.incomplete };
+      return { role: m.role, content: m.content.slice(0, 200000), incomplete: !!m.incomplete,
+        reasoning: cpText(m.reasoning, 200000), usage: m.usage && typeof m.usage === 'object' ? cpJsonObject(m.usage, 'Usage') : null,
+        latencyMs: typeof m.latencyMs === 'number' && isFinite(m.latencyMs) ? Math.max(0, m.latencyMs) : null,
+        tokensPerSecond: typeof m.tokensPerSecond === 'number' && isFinite(m.tokensPerSecond) ? Math.max(0, m.tokensPerSecond) : null,
+        model: cpText(m.model, 500), agentMode: cpText(m.agentMode, 20) };
     });
     return { id: raw.id.slice(0, 180), providerId: raw.providerId.slice(0, 180), title: cpText(raw.title || 'New conversation', 100), updatedAt: Number(raw.updatedAt) || Date.now(), messages: messages };
   }
@@ -150,6 +242,33 @@ var cpStore = (function () {
       commit(next);
       return this.active();
     },
+    setModel: function (id, modelId) {
+      var p = this.get(id);
+      if (!p || !p.models.some(function (m) { return m.modelId === modelId; })) throw new Error('Model was not found in this provider catalog.');
+      p.model = modelId;
+      return this.save(p);
+    },
+    setReasoning: function (id, effort) {
+      var p = this.get(id);
+      if (!p || !p.model) throw new Error('Choose a model first.');
+      if (cpEfforts.indexOf(effort) < 0) throw new Error('Invalid reasoning effort.');
+      p.models.forEach(function (m) { if (m.modelId === p.model) m.reasoningEffort = effort; });
+      return this.save(p);
+    },
+    agentModes: function () {
+      return cpAgentPresets.map(function (m) {
+        return { id: m.id, name: m.name, systemPrompt: Object.prototype.hasOwnProperty.call(state.agentPrompts, m.id) ? state.agentPrompts[m.id] : m.systemPrompt };
+      });
+    },
+    agentMode: function () { return this.agentModes().filter(function (m) { return m.id === state.agentMode; })[0]; },
+    setAgentMode: function (id) {
+      if (!cpAgentPresets.some(function (m) { return m.id === id; })) throw new Error('Unknown agent mode.');
+      var next = cpClone(state); next.agentMode = id; commit(next); return this.agentMode();
+    },
+    saveAgentPrompt: function (id, prompt) {
+      if (!cpAgentPresets.some(function (m) { return m.id === id; })) throw new Error('Unknown agent mode.');
+      var next = cpClone(state); next.agentPrompts[id] = cpText(prompt, 100000); commit(next); return this.agentMode();
+    },
     remove: function (id) {
       var next = cpClone(state);
       next.providers = next.providers.filter(function (p) { return p.id !== id; });
@@ -168,9 +287,89 @@ var cpStore = (function () {
       if (typeof json !== 'string' || json.length > 2000000) throw new Error('Import a JSON configuration smaller than 2 MB.');
       var parsed;
       try { parsed = JSON.parse(json); } catch (e) { throw new Error('The configuration is not valid JSON.'); }
+      if (parsed && (parsed.provider || (parsed.providers && !Array.isArray(parsed.providers)))) return this.importOpenCode(json);
       var next = normalizeConfig(parsed);
       commit(next);
       return this.list();
+    },
+    importOpenCode: function (json) {
+      if (typeof json !== 'string' || json.length > 2000000) throw new Error('Import a JSON configuration smaller than 2 MB.');
+      var raw;
+      try { raw = JSON.parse(json); } catch (e) { throw new Error('OpenCode configuration must be valid JSON (remove JSONC comments).'); }
+      var source = raw && (raw.providers || raw.provider);
+      if (!source || typeof source !== 'object' || Array.isArray(source) || Object.keys(source).length > 100) throw new Error('Expected an OpenCode provider / providers block (up to 100).');
+      var selection = typeof raw.model === 'string' ? raw.model : (raw.model && typeof raw.model.providerID === 'string' && typeof raw.model.model === 'string' ? raw.model.providerID + '/' + raw.model.model : '');
+      function credential(value) { return typeof value === 'string' && !/\{(?:env|file):|\$\{/.test(value) ? value : ''; }
+      var providers = Object.keys(source).map(function (id) {
+        var p = source[id];
+        if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('Invalid OpenCode provider: ' + id);
+        var settings = cpJsonObject(p.settings || p.options, 'OpenCode provider settings');
+        var template = cpTemplates.filter(function (t) { return t.id === id; })[0];
+        var pkg = cpText(p.package || p.npm, 500);
+        if (pkg && !/openai|anthropic|openrouter|deepseek/.test(pkg)) throw new Error('This browser supports OpenAI / Anthropic-compatible packages only: ' + id);
+        if (/responses/.test(pkg)) throw new Error('Responses-only packages are not supported here; use an OpenAI Chat-compatible endpoint.');
+        var protocol = /anthropic/.test(pkg) || (!pkg && id === 'anthropic') ? 'anthropic' : 'openai';
+        var rawModels = p.models || {};
+        if (typeof rawModels !== 'object' || Array.isArray(rawModels)) throw new Error('OpenCode models must be an object.');
+        var models = Object.keys(rawModels).map(function (key) {
+          var m = rawModels[key] || {}, options = {}, limit = m.limit || {}, caps = m.capabilities || {};
+          ['reasoningEffort', 'reasoning_effort', 'thinkingBudget', 'thinking', 'temperature', 'topP', 'top_p', 'frequencyPenalty', 'frequency_penalty', 'presencePenalty', 'presence_penalty', 'maxTokens', 'maxOutputTokens', 'extraBody'].forEach(function (name) {
+            if (settings[name] !== undefined) options[name] = settings[name];
+          });
+          options = cpMerge(options, cpJsonObject(m.settings || m.options, 'OpenCode model settings'));
+          ['baseURL', 'apiKey', 'headers', 'timeout', 'headerTimeout', 'chunkTimeout', 'encoding', 'transport'].forEach(function (name) { delete options[name]; });
+          var extra = cpMerge(cpJsonObject(p.body), cpJsonObject(options.extraBody));
+          extra = cpMerge(extra, cpJsonObject(m.body));
+          var known = /^(?:reasoningEffort|reasoning_effort|thinkingBudget|thinking|temperature|topP|top_p|frequencyPenalty|frequency_penalty|presencePenalty|presence_penalty|maxTokens|maxOutputTokens|extraBody)$/;
+          Object.keys(options).forEach(function (name) { if (!known.test(name)) { var one = {}; Object.defineProperty(one, name, { value: options[name], enumerable: true }); extra = cpMerge(extra, cpJsonObject(one)); } });
+          function option(camel, snake) { return options[camel] !== undefined ? options[camel] : options[snake]; }
+          var thinking = cpMerge(cpJsonObject(options.thinking), cpJsonObject(extra.thinking));
+          var budget = options.thinkingBudget !== undefined ? options.thinkingBudget : thinking.budget_tokens;
+          var effort = Object.prototype.hasOwnProperty.call(extra, 'reasoning_effort') ? extra.reasoning_effort : option('reasoningEffort', 'reasoning_effort');
+          delete extra.reasoning_effort;
+          if (thinking.type === 'enabled') {
+            if (effort === undefined) effort = 'high';
+            delete thinking.type; delete thinking.budget_tokens;
+          }
+          if (Object.keys(thinking).length) extra.thinking = thinking; else delete extra.thinking;
+          return { modelId: m.modelID || m.id || key, displayName: m.name || key, contextWindow: limit.context,
+            maxOutputTokens: options.maxOutputTokens !== undefined ? options.maxOutputTokens : (options.maxTokens !== undefined ? options.maxTokens : limit.output),
+            reasoningEffort: effort, thinkingBudget: budget,
+            temperature: options.temperature, topP: option('topP', 'top_p'), frequencyPenalty: option('frequencyPenalty', 'frequency_penalty'), presencePenalty: option('presencePenalty', 'presence_penalty'),
+            extraBody: extra, capabilities: { streaming: caps.streaming !== false, thinking: caps.reasoning === false ? false : (caps.reasoning ? caps.reasoning.supported !== false : m.reasoning !== false),
+              vision: Array.isArray(caps.input) ? caps.input.indexOf('image') >= 0 : !!(m.attachment || (m.modalities && Array.isArray(m.modalities.input) && m.modalities.input.indexOf('image') >= 0)), tools: caps.tools !== undefined ? !!caps.tools : !!m.tool_call } };
+        });
+        var chosenKey = selection.indexOf(id + '/') === 0 ? selection.slice(id.length + 1).split('#')[0] : '';
+        var chosen = chosenKey && rawModels[chosenKey] ? (rawModels[chosenKey].modelID || rawModels[chosenKey].id || chosenKey) : (models[0] && models[0].modelId);
+        var customHeaders = {}, importedHeaders = p.headers || settings.headers || {};
+        Object.keys(importedHeaders).forEach(function (key) { var v = credential(importedHeaders[key]); if (v) customHeaders[key] = v; });
+        return cpNormalizeProfile({ id: id, name: p.name || id, protocol: protocol, baseUrl: settings.baseURL || (template && template.baseUrl),
+          apiKey: credential(settings.apiKey), customHeaders: customHeaders, models: models, model: chosen });
+      });
+      var active = providers.filter(function (p) { return selection.indexOf(p.id + '/') === 0; })[0];
+      var next = normalizeConfig({ providers: providers, activeProviderId: active && active.id, agentMode: state.agentMode, agentPrompts: state.agentPrompts });
+      commit(next); return this.list();
+    },
+    exportOpenCode: function (includeSecrets) {
+      var out = { $schema: 'https://opencode.ai/config.json', providers: Object.create(null) };
+      state.providers.forEach(function (p) {
+        var models = Object.create(null), settings = { baseURL: p.baseUrl };
+        if (includeSecrets === true && p.apiKey) settings.apiKey = p.apiKey;
+        p.models.forEach(function (m) {
+          var opts = { reasoningEffort: m.reasoningEffort }, body = {};
+          ['temperature', 'topP', 'frequencyPenalty', 'presencePenalty'].forEach(function (key) { if (m[key] !== null) opts[key] = m[key]; });
+          if (m.thinkingBudget && p.protocol === 'anthropic' && m.reasoningEffort !== 'none') body.thinking = { type: 'enabled', budget_tokens: m.thinkingBudget };
+          body = cpMerge(body, m.extraBody);
+          if (body.thinking && body.thinking.type !== 'enabled') delete body.thinking.budget_tokens;
+          var limit = { output: m.maxOutputTokens }; if (m.contextWindow) limit.context = m.contextWindow;
+          models[m.modelId] = { name: m.displayName, limit: limit, settings: opts, body: body,
+            capabilities: { tools: m.capabilities.tools, input: m.capabilities.vision ? ['text', 'image'] : ['text'], output: ['text'], reasoning: { supported: m.capabilities.thinking } } };
+        });
+        out.providers[p.id] = { name: p.name, package: '@opencode/ai/providers/' + (p.protocol === 'anthropic' ? 'anthropic-compatible' : 'openai-compatible'), settings: settings, models: models };
+        if (includeSecrets === true && Object.keys(p.customHeaders).length) out.providers[p.id].headers = cpClone(p.customHeaders);
+        if (p.id === state.activeProviderId && p.model) out.model = p.id + '/' + p.model;
+      });
+      return JSON.stringify(out, null, 2);
     },
     subscribe: function (callback) {
       listeners.push(callback);
@@ -280,15 +479,27 @@ var cpClient = (function () {
   function buildBody(profile, messages, opts) {
     if (!Array.isArray(messages) || !messages.length || messages.length > 400) throw new Error('Pass between 1 and 400 text messages.');
     var system = opts.systemPrompt !== undefined ? cpText(opts.systemPrompt, 100000) : profile.systemPrompt;
+    if (opts.agentMode) {
+      var mode = cpStore.agentModes().filter(function (m) { return m.id === opts.agentMode; })[0];
+      if (!mode) throw new Error('Unknown agent mode.');
+      system = [mode.systemPrompt, system].filter(Boolean).join('\n\n');
+    }
     var items = messages.map(function (m) {
       if (!m || !/^(system|developer|user|assistant)$/.test(m.role)) throw new Error('Supported message roles: system, developer, user, assistant.');
       return { role: m.role, content: textContent(m.content) };
     });
-    var body = { model: cpText(opts.model || profile.model, 500).trim(), stream: opts.stream !== false };
+    var modelId = cpText(opts.model || profile.model, 500).trim();
+    if (!modelId) throw new Error('Choose a model ID in Providers before sending a message.');
+    var model = cpSelectedModel(profile, modelId);
+    var body = { model: modelId, stream: opts.stream !== false && model.capabilities.streaming };
     if (!body.model) throw new Error('Choose a model ID in Providers before sending a message.');
-    body.max_tokens = cpNumber(opts.maxTokens, profile.maxTokens, 1, 1000000, true, 'Max tokens');
-    var temperature = cpNumber(opts.temperature, profile.temperature, 0, profile.protocol === 'anthropic' ? 1 : 2, false, 'Temperature');
+    body.max_tokens = cpNumber(opts.maxOutputTokens === undefined ? opts.maxTokens : opts.maxOutputTokens, model.maxOutputTokens, 1, 1000000, true, 'Max tokens');
+    var temperature = cpNumber(opts.temperature, model.temperature, 0, profile.protocol === 'anthropic' ? 1 : 2, false, 'Temperature');
     if (temperature !== null) body.temperature = temperature;
+    var topP = cpNumber(opts.topP, model.topP, 0, 1, false, 'Top P');
+    if (topP !== null) body.top_p = topP;
+    var effort = opts.reasoningEffort === undefined ? model.reasoningEffort : opts.reasoningEffort;
+    if (cpEfforts.indexOf(effort) < 0) throw new Error('Invalid reasoning effort.');
     if (profile.protocol === 'anthropic') {
       var parts = system ? [system] : [];
       body.messages = [];
@@ -301,10 +512,42 @@ var cpClient = (function () {
         }
       });
       if (parts.length) body.system = parts.join('\n\n');
+      if (model.capabilities.thinking && effort !== 'none') {
+        var budgets = { low: 1024, medium: 4096, high: 8192, xhigh: 16384 };
+        var budget = cpNumber(opts.thinkingBudget, model.thinkingBudget, 0, 1000000, true, 'Thinking budget');
+        if (budget === null) budget = Math.min(budgets[effort], body.max_tokens - 1);
+        body.thinking = { type: 'enabled', budget_tokens: budget };
+      }
     } else {
       body.messages = system ? [{ role: 'system', content: system }].concat(items) : items;
+      ['frequencyPenalty', 'presencePenalty'].forEach(function (key) {
+        var val = cpNumber(opts[key], model[key], -2, 2, false, key);
+        if (val !== null) body[key === 'frequencyPenalty' ? 'frequency_penalty' : 'presence_penalty'] = val;
+      });
+      if (model.capabilities.thinking && effort !== 'none') body.reasoning_effort = effort;
+      // Official reasoning models reject the legacy max_tokens field.
+      if (new URL(profile.baseUrl).hostname === 'api.openai.com' && /^(?:o\d|gpt-[5-9])/.test(modelId)) {
+        body.max_completion_tokens = body.max_tokens; delete body.max_tokens;
+      }
+      if (body.stream) body.stream_options = { include_usage: true };
     }
     if (!items.some(function (m) { return m.role === 'user'; })) throw new Error('At least one user message is required.');
+    var extra = cpMerge(model.extraBody, cpJsonObject(opts.extraBody));
+    // Routing, transcript and streaming are owned by this client, not extraBody.
+    ['model', 'messages', 'system', 'stream'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(extra, key)) throw new Error('extraBody cannot override ' + key + '; use the matching chat option.'); });
+    body = cpMerge(body, extra);
+    if (profile.protocol === 'openai' && Object.prototype.hasOwnProperty.call(extra, 'max_completion_tokens')) delete body.max_tokens;
+    else if (profile.protocol === 'openai' && Object.prototype.hasOwnProperty.call(extra, 'max_tokens')) delete body.max_completion_tokens;
+    if (profile.protocol === 'anthropic') {
+      if (body.thinking && body.thinking.type !== 'enabled') delete body.thinking.budget_tokens;
+      if (body.thinking && (body.thinking.type === 'enabled' || body.thinking.type === 'adaptive')) {
+        delete body.temperature; delete body.top_p; delete body.top_k;
+      }
+      if (body.thinking && body.thinking.type === 'enabled') {
+        var n = body.thinking.budget_tokens;
+        if (!Number.isInteger(n) || n < 1024 || n >= body.max_tokens) throw new Error('Anthropic thinking budget must be at least 1024 and below max output tokens.');
+      }
+    }
     return body;
   }
   // Incremental line parsing accepts LF, CRLF (even split across chunks), and CR.
@@ -405,14 +648,38 @@ var cpClient = (function () {
       var profile = resolveProfile(opts.provider || opts.providerId);
       var body = buildBody(profile, messages, opts);
       var request = begin(profile, profile.protocol === 'anthropic' ? '/messages' : '/chat/completions', body, opts);
-      var result = { content: '', model: body.model, providerId: profile.id, usage: null, finishReason: null };
+      var startedAt = Date.now(), firstTokenAt = null;
+      var result = { content: '', reasoning: '', model: body.model, providerId: profile.id, usage: null, finishReason: null, latencyMs: null, tokensPerSecond: null };
       var terminal = false;
+      function stamp() { if (firstTokenAt === null) firstTokenAt = Date.now(); }
       function append(text) {
-        if (!text) return;
+        if (!text || typeof text !== 'string') return;
+        stamp();
         result.content += text;
         if (result.content.length > 2000000) throw new Error('Provider response exceeds the 2 MB safety limit.');
         if (typeof opts.onToken === 'function') opts.onToken(text, result.content);
       }
+      function appendReasoning(text) {
+        if (!text || typeof text !== 'string') return;
+        stamp(); result.reasoning += text;
+        if (result.reasoning.length > 2000000) throw new Error('Provider reasoning exceeds the 2 MB safety limit.');
+        if (typeof opts.onReasoning === 'function') opts.onReasoning(text, result.reasoning);
+      }
+      function reasoning(delta) {
+        // Providers sometimes send both a summary and details for the same tokens.
+        var text = delta.reasoning_content || delta.reasoning || delta.reasoning_text || delta.thinking;
+        if (typeof text === 'string') appendReasoning(text);
+        else if (Array.isArray(delta.reasoning_details)) delta.reasoning_details.forEach(function (item) {
+          if (item && (item.type === 'reasoning.text' || item.type === 'reasoning.summary')) appendReasoning(item.text || item.summary);
+        });
+      }
+      function block(item) {
+        if (!item) return;
+        if (item.type === 'text' || item.type === 'output_text') append(item.text);
+        if (item.type === 'thinking') appendReasoning(item.thinking);
+        if (item.type === 'tool_use') throw new Error('This text chat has no tool runner. Disable tools / tool_choice in extraBody or use the main agent.');
+      }
+      function hasTools(message) { return (Array.isArray(message.tool_calls) ? message.tool_calls.length > 0 : !!message.tool_calls) || !!message.function_call; }
       function consume(event, data) {
         if (data.trim() === '[DONE]') { terminal = true; return false; }
         var json;
@@ -421,18 +688,28 @@ var cpClient = (function () {
         if (event === 'error' || json.error || json.type === 'error') throw new Error(safeError(profile, (json.error && (json.error.message || json.error)) || json.message || 'Provider stream error.'));
         if (json.model) result.model = json.model;
         if (json.usage) result.usage = Object.assign({}, result.usage || {}, json.usage);
+        if (/^response\.(reasoning_summary_text|reasoning_text)\.delta$/.test(json.type)) appendReasoning(json.delta);
+        if (json.type === 'response.output_text.delta') append(json.delta);
+        if (json.type === 'response.failed' || json.type === 'response.incomplete') throw new Error('Provider response failed or was incomplete.');
+        if (json.type === 'response.completed') {
+          if (json.response && json.response.usage) result.usage = json.response.usage;
+          terminal = true; return false;
+        }
         if (profile.protocol === 'anthropic') {
           if (json.type === 'message_start' && json.message) {
             if (json.message.model) result.model = json.message.model;
             if (json.message.usage) result.usage = Object.assign({}, result.usage || {}, json.message.usage);
           }
-          if (json.type === 'content_block_start' && json.content_block && json.content_block.type === 'text') append(json.content_block.text);
+          if (json.type === 'content_block_start') block(json.content_block);
           if (json.type === 'content_block_delta' && json.delta && json.delta.type === 'text_delta') append(json.delta.text);
+          if (json.type === 'content_block_delta' && json.delta && json.delta.type === 'thinking_delta') appendReasoning(json.delta.thinking);
           if (json.type === 'message_delta' && json.delta) result.finishReason = json.delta.stop_reason || result.finishReason;
           if (json.type === 'message_stop') { terminal = true; return false; }
         } else if (Array.isArray(json.choices) && json.choices[0]) {
           var choice = json.choices[0];
           var delta = choice.delta || choice.message || {};
+          reasoning(delta);
+          if (hasTools(delta)) throw new Error('This text chat has no tool runner. Disable tools / tool_choice in extraBody or use the main agent.');
           if (typeof delta.content === 'string') append(delta.content);
           if (typeof delta.refusal === 'string') append(delta.refusal);
           if (choice.finish_reason) result.finishReason = choice.finish_reason;
@@ -451,14 +728,23 @@ var cpClient = (function () {
           if (json.model) result.model = json.model;
           result.usage = json.usage || null;
           if (profile.protocol === 'anthropic' && Array.isArray(json.content)) {
-            json.content.forEach(function (block) { if (block.type === 'text') append(block.text); });
+            json.content.forEach(block);
             result.finishReason = json.stop_reason || null;
           } else if (Array.isArray(json.choices) && json.choices[0]) {
             var choice = json.choices[0];
+            if (choice.message) {
+              reasoning(choice.message);
+              if (hasTools(choice.message)) throw new Error('This text chat has no tool runner. Use the main agent for tool execution.');
+            }
             append(textContent((choice.message && (choice.message.content || choice.message.refusal)) || ''));
             result.finishReason = choice.finish_reason || null;
           } else throw new Error('The provider returned an unsupported chat response. Check the selected protocol.');
         }
+        result.durationMs = Math.max(1, Date.now() - startedAt);
+        result.latencyMs = Math.max(0, (firstTokenAt === null ? Date.now() : firstTokenAt) - startedAt);
+        var completion = result.usage && (result.usage.completion_tokens === undefined ? result.usage.output_tokens : result.usage.completion_tokens);
+        if (typeof completion === 'number' && isFinite(completion) && completion >= 0) result.tokensPerSecond = Math.round(completion / (result.durationMs / 1000) * 10) / 10;
+        if (typeof opts.onUsage === 'function' && result.usage) opts.onUsage(cpClone(result.usage));
         return result;
       } catch (err) { throw request.error(err); }
       finally { request.cleanup(); }
@@ -576,6 +862,9 @@ var cpUI = (function () {
   var root = null, refs = {}, draft = null, dirty = false, tab = 'chat';
   var conversation = null, busy = false, aborter = null, returnFocus = null;
   var renderTimer = null, transferUrl = null, formRequest = null, formRevision = 0;
+  var editingModelId = '', reasoningOpen = Object.create(null), transferFormat = 'native';
+  var agentPromptDirty = false;
+  var modelFields = ['displayName', 'contextWindow', 'reasoningEffort', 'thinkingBudget', 'temperature', 'topP', 'frequencyPenalty', 'presencePenalty'];
 
   function find(id) { return root.querySelector('#agy-cp-' + id); }
   function action(name) { return root.querySelector('[data-cp-action="' + name + '"]'); }
@@ -601,15 +890,25 @@ var cpUI = (function () {
   }
   function modelOptions() {
     var models = draft && draft.models || [];
-    fillOptions(field('fetchedModel'), models.map(function (id) { return { id: id }; }), draft && draft.model, models.length ? 'Choose a fetched model…' : 'Fetch Models to load available IDs');
+    fillOptions(field('fetchedModel'), models.map(function (m) { return { id: m.modelId, name: m.displayName + ' · ' + m.modelId }; }), editingModelId, models.length ? 'Choose a catalog model…' : 'Fetch Models or add a model');
     refs.models.replaceChildren();
-    models.forEach(function (id) { var option = cpElement('option'); option.value = id; refs.models.appendChild(option); });
+    models.forEach(function (m) { var option = cpElement('option'); option.value = m.modelId; refs.models.appendChild(option); });
+  }
+  function fillModel(model) {
+    editingModelId = model ? model.modelId : '';
+    var m = model || cpNormalizeModel({ modelId: 'new-model' }, draft);
+    field('model').value = model ? m.modelId : '';
+    modelFields.forEach(function (key) { field(key).value = m[key] == null ? '' : m[key]; });
+    field('maxTokens').value = m.maxOutputTokens;
+    field('extraBody').value = JSON.stringify(m.extraBody, null, 2);
+    ['streaming', 'thinking', 'vision', 'tools'].forEach(function (key) { field('cap-' + key).checked = m.capabilities[key]; });
   }
   function loadDraft(profile) {
     if (formRequest) { formRequest.abort(); formRequest = null; }
     formRevision++;
     draft = cpClone(profile); dirty = false;
-    ['name', 'baseUrl', 'apiKey', 'model', 'protocol', 'temperature', 'maxTokens', 'systemPrompt'].forEach(function (name) { field(name).value = draft[name] == null ? '' : draft[name]; });
+    ['name', 'baseUrl', 'apiKey', 'protocol', 'systemPrompt'].forEach(function (name) { field(name).value = draft[name] == null ? '' : draft[name]; });
+    fillModel(draft.model ? cpSelectedModel(draft) : null);
     field('customHeaders').value = JSON.stringify(draft.customHeaders || {}, null, 2);
     field('temperature').max = draft.protocol === 'anthropic' ? '1' : '2';
     field('apiKey').type = 'password'; action('reveal-key').textContent = 'Show';
@@ -619,7 +918,16 @@ var cpUI = (function () {
   }
   function readDraft() {
     var next = cpClone(draft);
-    ['name', 'baseUrl', 'apiKey', 'model', 'protocol', 'temperature', 'maxTokens', 'systemPrompt', 'customHeaders'].forEach(function (name) { next[name] = field(name).value; });
+    ['name', 'baseUrl', 'apiKey', 'protocol', 'systemPrompt', 'customHeaders'].forEach(function (name) { next[name] = field(name).value; });
+    var id = field('model').value.trim();
+    if (id) {
+      var m = { modelId: id, maxOutputTokens: field('maxTokens').value, extraBody: field('extraBody').value, capabilities: {} };
+      modelFields.forEach(function (key) { m[key] = field(key).value; });
+      ['streaming', 'thinking', 'vision', 'tools'].forEach(function (key) { m.capabilities[key] = field('cap-' + key).checked; });
+      var index = next.models.map(function (model) { return model.modelId; }).indexOf(editingModelId);
+      if (index < 0) next.models.push(m); else next.models[index] = m;
+      next.model = id;
+    } else if (editingModelId) throw new Error('Model ID is required. Use Remove model to delete it.');
     return cpNormalizeProfile(next);
   }
   function newConversation() {
@@ -640,6 +948,21 @@ var cpUI = (function () {
     fillOptions(refs.active, providers, active && active.id, providers.length ? undefined : 'No saved providers');
     fillOptions(refs.profiles, providers, draft && draft.id, draft && !cpStore.get(draft.id) ? 'Unsaved profile' : undefined);
     refs.providerLabel.textContent = active ? active.name + (active.model ? ' / ' + active.model : ' / Choose a model in Providers') : 'Add a provider to start chatting';
+    fillOptions(refs.quickModel, active ? active.models.map(function (m) { return { id: m.modelId, name: m.displayName }; }) : [], active && active.model, active && active.models.length ? undefined : 'No models');
+    refs.quickModel.disabled = busy || !active || !active.models.length;
+    var model = active && active.model ? cpSelectedModel(active) : null;
+    root.querySelectorAll('[data-cp-effort]').forEach(function (button) {
+      button.setAttribute('aria-pressed', String(!!model && model.reasoningEffort === button.dataset.cpEffort));
+      button.disabled = busy || !model || !model.capabilities.thinking;
+    });
+    var mode = cpStore.agentMode();
+    fillOptions(refs.agentMode, cpStore.agentModes(), mode.id);
+    refs.modelInfo.textContent = model ? (model.contextWindow ? model.contextWindow.toLocaleString() + ' context · ' : '') + model.maxOutputTokens.toLocaleString() + ' max output' + (model.capabilities.thinking ? '' : ' · Thinking disabled') : 'Configure a model in Providers';
+    if (draft && !dirty) {
+      var savedDraft = cpStore.get(draft.id);
+      if (savedDraft) { draft = savedDraft; fillModel(draft.model ? cpSelectedModel(draft) : null); modelOptions(); }
+    }
+    if (refs.agentPrompt.dataset.mode !== mode.id || !agentPromptDirty) { refs.agentPrompt.value = mode.systemPrompt; refs.agentPrompt.dataset.mode = mode.id; agentPromptDirty = false; }
     action('delete-provider').disabled = busy || !draft || !cpStore.get(draft.id);
     action('activate').disabled = busy || !draft || !cpStore.get(draft.id) || (active && draft.id === active.id);
     refs.active.disabled = busy || !providers.length;
@@ -655,17 +978,36 @@ var cpUI = (function () {
   function messageNode(message) {
     var article = cpElement('article', 'agy-cp-message agy-cp-' + message.role);
     var heading = cpElement('div', 'agy-cp-message-heading');
-    heading.appendChild(cpElement('span', '', message.role === 'user' ? 'You' : 'Assistant'));
+    heading.appendChild(cpElement('span', '', message.role === 'user' ? 'You' : 'Assistant' + (message.agentMode ? ' · ' + message.agentMode : '') + (message.model ? ' / ' + message.model : '')));
     var copy = cpElement('button', 'agy-cp-copy', 'Copy'); copy.type = 'button';
     copy.setAttribute('aria-label', 'Copy ' + (message.role === 'user' ? 'message' : 'response'));
     copy.addEventListener('click', function () { cpCopyText(message.content, copy); }); heading.appendChild(copy);
     article.appendChild(heading);
+    if (message.reasoning) {
+      var details = cpElement('details', 'agy-cp-reasoning');
+      var key = conversation ? conversation.id + ':' + conversation.messages.indexOf(message) : '';
+      details.open = !!reasoningOpen[key];
+      details.addEventListener('toggle', function () { reasoningOpen[key] = details.open; });
+      details.appendChild(cpElement('summary', '', 'Reasoning / Thinking'));
+      details.appendChild(cpElement('div', 'agy-cp-reasoning-text', message.reasoning));
+      article.appendChild(details);
+    }
     var body = cpElement('div', 'agy-cp-markdown');
     if (message.content) {
       if (message.role === 'assistant') cpRenderMarkdown(body, message.content);
       else body.textContent = message.content;
     } else body.textContent = busy ? 'Thinking…' : 'No response received.';
     article.appendChild(body);
+    if (message.usage) {
+      var input = message.usage.prompt_tokens === undefined ? message.usage.input_tokens : message.usage.prompt_tokens;
+      var output = message.usage.completion_tokens === undefined ? message.usage.output_tokens : message.usage.completion_tokens;
+      var stats = [];
+      if (typeof input === 'number') stats.push(input.toLocaleString() + ' prompt');
+      if (typeof output === 'number') stats.push(output.toLocaleString() + ' completion');
+      if (typeof message.tokensPerSecond === 'number') stats.push(message.tokensPerSecond.toFixed(1) + ' tok/s');
+      if (typeof message.latencyMs === 'number') stats.push(message.latencyMs + ' ms latency');
+      article.appendChild(cpElement('small', 'agy-cp-metrics', stats.join(' · ')));
+    }
     if (message.incomplete && !busy) article.appendChild(cpElement('small', 'agy-cp-hint', 'Incomplete response. Not included in subsequent requests.'));
     return article;
   }
@@ -723,7 +1065,7 @@ var cpUI = (function () {
     conversation.messages.push({ role: 'user', content: text });
     if (conversation.title === 'New conversation') conversation.title = text.replace(/\s+/g, ' ').slice(0, 70);
     var outgoing = conversation.messages.filter(function (m) { return !m.incomplete && m.content; }).map(function (m) { return { role: m.role, content: m.content }; });
-    var assistant = { role: 'assistant', content: '', incomplete: true };
+    var assistant = { role: 'assistant', content: '', reasoning: '', model: provider.model, agentMode: cpStore.agentMode().id, incomplete: true };
     conversation.messages.push(assistant);
     refs.prompt.value = ''; resizePrompt();
     aborter = new AbortController(); setBusy(true); renderMessages();
@@ -732,10 +1074,13 @@ var cpUI = (function () {
     try {
       var start = Date.now();
       var result = await cpClient.chat(outgoing, {
-        provider: provider, signal: aborter.signal,
+        provider: provider, signal: aborter.signal, agentMode: assistant.agentMode,
+        onReasoning: function (_token, all) { status('Thinking with ' + provider.name + '…'); assistant.reasoning = all; scheduleMessage(); },
         onToken: function (_token, all) { if (!assistant.content) status('Receiving from ' + provider.name + '…'); assistant.content = all; scheduleMessage(); }
       });
       assistant.content = result.content; assistant.incomplete = false;
+      assistant.reasoning = result.reasoning; assistant.model = result.model;
+      assistant.usage = result.usage; assistant.latencyMs = result.latencyMs; assistant.tokensPerSecond = result.tokensPerSecond;
       status('Complete · ' + result.model + ' · ' + ((Date.now() - start) / 1000).toFixed(1) + ' s', 'success');
     } catch (e) { status(e.name === 'AbortError' ? 'Generation stopped.' : e.message, e.name === 'AbortError' ? 'info' : 'error'); }
     finally {
@@ -783,8 +1128,10 @@ var cpUI = (function () {
       if (kind === 'models') {
         var models = await cpClient.fetchModels(p, { signal: request.signal });
         if (revision !== formRevision) return;
-        draft.models = models; dirty = true;
-        if (!field('model').value && models.length) { field('model').value = models[0]; draft.model = models[0]; }
+        draft = p;
+        models.forEach(function (id) { if (draft.models.length < 2000 && !draft.models.some(function (m) { return m.modelId === id; })) draft.models.push(cpNormalizeModel(id, draft)); });
+        if (!draft.model && draft.models.length) draft.model = draft.models[0].modelId;
+        fillModel(draft.model ? cpSelectedModel(draft) : null); dirty = true;
         modelOptions();
         status(models.length ? models.length + ' models loaded. Save to keep this list.' : 'Connected, but no models were listed. Enter a model ID manually.', models.length ? 'success' : 'info', true);
       } else {
@@ -797,18 +1144,20 @@ var cpUI = (function () {
       if (revision === formRevision) { formRequest = null; action('fetch-models').disabled = busy; action('test').disabled = busy; }
     }
   }
-  function exportConfig() {
+  function exportConfig(format) {
     var include = refs.includeSecrets.checked;
     if (include && !cpGlobal.confirm('This export will contain API keys and custom headers in plain text. Continue?')) return;
-    refs.transfer.value = cpStore.exportConfig(include);
+    transferFormat = format === 'opencode' ? 'opencode' : 'native';
+    refs.transfer.value = transferFormat === 'opencode' ? cpStore.exportOpenCode(include) : cpStore.exportConfig(include);
     refs.transferDetails.open = true;
     status(include ? 'Export prepared with secrets. Keep it private.' : 'Export prepared without API keys or custom headers.', 'success', true);
   }
-  function importConfig(text) {
+  function importConfig(text, format) {
     if (busy || !discardDraft()) return;
     if (!cpGlobal.confirm('Replace all saved provider profiles with this configuration? Conversation history is kept on this device.')) return;
     safely(function () {
-      cpStore.importConfig(text);
+      if (format === 'opencode') cpStore.importOpenCode(text); else cpStore.importConfig(text);
+      agentPromptDirty = false;
       loadDraft(cpStore.active() || cpStore.create('openai'));
       newConversation();
       status('Configuration imported. Select a provider and review its Base URL before sending.', 'success', true);
@@ -825,8 +1174,8 @@ var cpUI = (function () {
     if (!root || root.hidden) return;
     if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); close(); return; }
     if (event.key !== 'Tab') return;
-    var focusable = Array.prototype.filter.call(root.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]'), function (node) {
-      return !node.closest('[hidden]') && !node.classList.contains('agy-cp-copy-buffer') && (!node.closest('details') || node.closest('details').open);
+    var focusable = Array.prototype.filter.call(root.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], summary, [tabindex="0"]'), function (node) {
+      return !node.closest('[hidden]') && !node.classList.contains('agy-cp-copy-buffer') && (node.tagName === 'SUMMARY' || !node.closest('details') || node.closest('details').open);
     });
     if (!focusable.length) return;
     var first = focusable[0], last = focusable[focusable.length - 1], current = cpDoc.activeElement;
@@ -840,11 +1189,14 @@ var cpUI = (function () {
     // This is static application markup; never interpolate provider/user strings here.
     root.innerHTML = '<div class="agy-cp-backdrop" data-cp-action="backdrop"></div>' +
       '<section class="agy-cp-drawer" role="dialog" aria-modal="true" aria-labelledby="agy-cp-title">' +
-      '<header class="agy-cp-header"><div><h2 id="agy-cp-title">Custom AI</h2><p>Direct to your provider. Separate from the agent.</p></div><button type="button" class="agy-cp-close" data-cp-action="close" aria-label="Close custom AI">×</button></header>' +
+      '<header class="agy-cp-header"><div><h2 id="agy-cp-title">Custom AI <span class="agy-cp-pro-badge">PRO</span></h2><p>Provider &amp; model workspace · Direct text chat, no execution tools</p></div><button type="button" class="agy-cp-close" data-cp-action="close" aria-label="Close custom AI">×</button></header>' +
       '<div class="agy-cp-nav" role="tablist" aria-label="Custom AI views"><button type="button" id="agy-cp-tab-chat" role="tab" data-cp-tab="chat" aria-controls="agy-cp-chat-panel" aria-selected="true">Chat</button><button type="button" id="agy-cp-tab-providers" role="tab" data-cp-tab="providers" aria-controls="agy-cp-providers-panel" aria-selected="false" tabindex="-1">Providers</button><span class="agy-cp-local-note">Stored on this device</span></div>' +
       '<div id="agy-cp-chat-panel" class="agy-cp-chat-panel" role="tabpanel" aria-labelledby="agy-cp-tab-chat">' +
-      '<div class="agy-cp-chat-toolbar"><label class="agy-cp-sr" for="agy-cp-active">Active provider</label><select id="agy-cp-active" data-cp-lock></select><button type="button" class="agy-cp-button" data-cp-action="new-chat" data-cp-lock>New chat</button></div>' +
-      '<div class="agy-cp-history-row"><label class="agy-cp-sr" for="agy-cp-history">Conversation history</label><select id="agy-cp-history" data-cp-lock></select><button type="button" class="agy-cp-text-button" data-cp-action="delete-chat" data-cp-lock>Delete chat</button></div>' +
+      '<div class="agy-cp-chat-toolbar"><label class="agy-cp-switch-label">Provider<select id="agy-cp-active" data-cp-lock></select></label><label class="agy-cp-switch-label">Model<select id="agy-cp-quick-model" data-cp-lock></select></label></div>' +
+      '<div class="agy-cp-mode-toolbar"><label class="agy-cp-switch-label">Agent mode<select id="agy-cp-agent-mode" data-cp-lock></select></label><div class="agy-cp-efforts" role="group" aria-label="Reasoning effort"><span>Reasoning</span><div><button type="button" data-cp-effort="none" data-cp-lock aria-label="Reasoning off">off</button><button type="button" data-cp-effort="low" data-cp-lock>low</button><button type="button" data-cp-effort="medium" data-cp-lock aria-label="Medium reasoning">med</button><button type="button" data-cp-effort="high" data-cp-lock>high</button><button type="button" data-cp-effort="xhigh" data-cp-lock aria-label="Extra high reasoning">xhigh</button></div></div></div>' +
+      '<div class="agy-cp-model-info" id="agy-cp-model-info"></div>' +
+      '<details class="agy-cp-agent-editor"><summary>Edit mode system prompt</summary><label for="agy-cp-agent-prompt" class="agy-cp-hint">Saved per mode. These are instruction presets, not an autonomous tool agent.</label><textarea id="agy-cp-agent-prompt" rows="3" maxlength="100000" data-cp-lock></textarea><button type="button" class="agy-cp-text-button" data-cp-action="save-agent-prompt" data-cp-lock>Save mode prompt</button></details>' +
+      '<div class="agy-cp-history-row"><button type="button" class="agy-cp-text-button" data-cp-action="new-chat" data-cp-lock>New chat</button><label class="agy-cp-sr" for="agy-cp-history">Conversation history</label><select id="agy-cp-history" data-cp-lock></select><button type="button" class="agy-cp-text-button" data-cp-action="delete-chat" data-cp-lock>Delete chat</button></div>' +
       '<div id="agy-cp-messages" class="agy-cp-messages" role="log" aria-label="Conversation" aria-live="off"></div>' +
       '<form id="agy-cp-chat-form" class="agy-cp-composer"><p id="agy-cp-provider-label" class="agy-cp-hint"></p><label class="agy-cp-sr" for="agy-cp-prompt">Message</label><div class="agy-cp-prompt-row"><textarea id="agy-cp-prompt" rows="2" maxlength="100000" placeholder="Message your model…"></textarea><button id="agy-cp-send" class="agy-cp-button agy-cp-primary" type="submit">Send</button></div><div id="agy-cp-status" class="agy-cp-status" role="status" aria-live="polite"></div><small class="agy-cp-hint">Enter to send · Shift+Enter for a new line. Messages and keys are stored locally, not encrypted.</small></form></div>' +
       '<div id="agy-cp-providers-panel" class="agy-cp-providers-panel" role="tabpanel" aria-labelledby="agy-cp-tab-providers" hidden>' +
@@ -854,19 +1206,26 @@ var cpUI = (function () {
       '<div class="agy-cp-form-grid"><label>Profile name<input name="name" maxlength="120" required data-cp-lock></label><label>Protocol<select name="protocol" data-cp-lock><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic compatible</option></select></label>' +
       '<label class="agy-cp-full">Base URL<input name="baseUrl" type="url" required placeholder="https://api.example.com/v1" spellcheck="false" autocapitalize="none" data-cp-lock></label>' +
       '<label class="agy-cp-full">API key <span class="agy-cp-hint">Optional for local servers</span><span class="agy-cp-key-row"><input name="apiKey" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false" data-cp-lock><button type="button" class="agy-cp-text-button" data-cp-action="reveal-key">Show</button></span></label>' +
-      '<label class="agy-cp-full">Model ID<input name="model" list="agy-cp-models" placeholder="Fetch Models or enter an exact model ID" maxlength="500" spellcheck="false" autocapitalize="none" data-cp-lock><datalist id="agy-cp-models"></datalist></label>' +
-      '<label class="agy-cp-full">Available models<select name="fetchedModel" data-cp-lock></select></label>' +
-      '<label>Temperature<input name="temperature" type="number" min="0" max="2" step="0.01" placeholder="Provider default" data-cp-lock></label><label>Max tokens<input name="maxTokens" type="number" min="1" max="1000000" step="1" required data-cp-lock></label>' +
+      '<div class="agy-cp-catalog-title agy-cp-full"><h3>Model catalog</h3><p class="agy-cp-hint">Each model keeps its own limits, reasoning and request options. Saving selects the edited model.</p></div>' +
+      '<label class="agy-cp-full">Catalog model<select name="fetchedModel" data-cp-lock></select></label>' +
+      '<div class="agy-cp-full agy-cp-catalog-actions"><button type="button" class="agy-cp-text-button" data-cp-action="add-model" data-cp-lock>+ Add model</button><button type="button" class="agy-cp-text-button agy-cp-danger" data-cp-action="remove-model" data-cp-lock>Remove model</button></div>' +
+      '<label>Model ID<input name="model" list="agy-cp-models" placeholder="Exact API model ID" maxlength="500" spellcheck="false" autocapitalize="none" data-cp-lock><datalist id="agy-cp-models"></datalist></label><label>Display name<input name="displayName" maxlength="500" placeholder="Friendly model name" data-cp-lock></label>' +
+      '<label>Context window<input name="contextWindow" type="number" min="1" max="100000000" step="1" placeholder="Unknown / provider default" data-cp-lock></label><label>Max output tokens<input name="maxTokens" type="number" min="1" max="1000000" step="1" required data-cp-lock></label>' +
+      '<label>Reasoning effort<select name="reasoningEffort" data-cp-lock><option value="none">None / provider default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option></select></label><label>Thinking budget (tokens)<input name="thinkingBudget" type="number" min="0" max="1000000" step="1" placeholder="Auto from effort (Anthropic ≥1024)" data-cp-lock></label>' +
+      '<label>Temperature<input name="temperature" type="number" min="0" max="2" step="0.01" placeholder="Provider default" data-cp-lock></label><label>Top P<input name="topP" type="number" min="0" max="1" step="0.01" placeholder="Provider default" data-cp-lock></label>' +
+      '<label>Frequency penalty<input name="frequencyPenalty" type="number" min="-2" max="2" step="0.01" placeholder="OpenAI-compatible only" data-cp-lock></label><label>Presence penalty<input name="presencePenalty" type="number" min="-2" max="2" step="0.01" placeholder="OpenAI-compatible only" data-cp-lock></label>' +
+      '<fieldset class="agy-cp-full agy-cp-capabilities"><legend>Model capabilities</legend><label class="agy-cp-check"><input type="checkbox" name="cap-streaming" data-cp-lock>Streaming</label><label class="agy-cp-check"><input type="checkbox" name="cap-thinking" data-cp-lock>Thinking</label><label class="agy-cp-check"><input type="checkbox" name="cap-vision" data-cp-lock>Vision</label><label class="agy-cp-check"><input type="checkbox" name="cap-tools" data-cp-lock>Tools</label><p class="agy-cp-hint">Declare only features supported by your model. Vision/tools are catalog metadata; this drawer sends text only and does not execute tool calls. Context window is metadata, not automatic truncation.</p></fieldset>' +
+      '<label class="agy-cp-full">Extra request body (JSON)<textarea name="extraBody" class="agy-cp-mono" rows="4" maxlength="100000" spellcheck="false" placeholder=\'{"provider":{"order":["provider-name"]},"options":{"num_ctx":128000}}\' data-cp-lock></textarea><span class="agy-cp-hint">Deep-merged last; arrays replace. model/messages/system/stream are reserved. Anthropic manual thinking requires a budget below max output; for adaptive-only models use {"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}. Sampling is omitted while thinking. Off omits mapped reasoning (provider default); extraBody overrides still apply.</span></label>' +
       '<label class="agy-cp-full">System prompt<textarea name="systemPrompt" rows="3" maxlength="100000" placeholder="Optional instructions for this provider" data-cp-lock></textarea></label>' +
       '<label class="agy-cp-full">Custom headers (JSON)<textarea name="customHeaders" class="agy-cp-mono" rows="3" spellcheck="false" placeholder=\'{"X-Custom-Header":"value"}\' data-cp-lock></textarea></label></div>' +
       '<div class="agy-cp-form-actions"><button type="submit" class="agy-cp-button agy-cp-primary" data-cp-lock>Save profile</button><button type="button" class="agy-cp-button" data-cp-action="fetch-models" data-cp-lock>Fetch Models</button><button type="button" class="agy-cp-button" data-cp-action="test" data-cp-lock>Test</button></div></form>' +
       '<div id="agy-cp-provider-status" class="agy-cp-status" role="status" aria-live="polite"></div>' +
       '<p class="agy-cp-hint">Test checks GET /models only; it does not generate a paid completion. A provider without model discovery can still chat with a manually entered model ID. Direct browser access requires provider CORS support; HTTPS pages may block local HTTP.</p>' +
-      '<details id="agy-cp-transfer-details" class="agy-cp-transfer"><summary>Import / export configuration</summary><p class="agy-cp-hint">API keys and headers stay out of exports by default. Imported profiles replace saved profiles, not conversation history.</p><label class="agy-cp-check"><input id="agy-cp-include-secrets" type="checkbox">Include API keys and custom headers (sensitive)</label><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="export" data-cp-lock>Export JSON</button><button type="button" class="agy-cp-button" data-cp-action="choose-file" data-cp-lock>Open JSON file</button><input id="agy-cp-import-file" type="file" accept="application/json,.json" hidden></div><label for="agy-cp-transfer">Configuration JSON</label><textarea id="agy-cp-transfer" class="agy-cp-mono" rows="6" spellcheck="false" placeholder="Export appears here, or paste configuration to import." data-cp-lock></textarea><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="copy-config">Copy JSON</button><button type="button" class="agy-cp-button" data-cp-action="download">Download JSON</button><button type="button" class="agy-cp-button" data-cp-action="import" data-cp-lock>Import JSON</button></div></details>' +
+      '<details id="agy-cp-transfer-details" class="agy-cp-transfer"><summary>Import / export · OpenCode compatible</summary><p class="agy-cp-hint">Imports replace saved profiles, not history. Supports legacy provider/options and native providers/settings JSON. Environment/file references cannot resolve in this browser: enter keys manually. Other OpenCode agents, permissions and tools are not imported. Custom extraBody can contain secrets: review every export.</p><label class="agy-cp-check"><input id="agy-cp-include-secrets" type="checkbox">Include API keys and custom headers (sensitive)</label><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="export" data-cp-lock>Export JSON</button><button type="button" class="agy-cp-button" data-cp-action="export-opencode" data-cp-lock>Export opencode.json</button><button type="button" class="agy-cp-button" data-cp-action="choose-file" data-cp-lock>Open JSON file</button><input id="agy-cp-import-file" type="file" accept="application/json,.json" hidden></div><label for="agy-cp-transfer">Configuration JSON</label><textarea id="agy-cp-transfer" class="agy-cp-mono" rows="6" spellcheck="false" placeholder="Export appears here, or paste opencode.json or native configuration." data-cp-lock></textarea><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="copy-config">Copy JSON</button><button type="button" class="agy-cp-button" data-cp-action="download">Download JSON</button><button type="button" class="agy-cp-button" data-cp-action="import" data-cp-lock>Import JSON</button><button type="button" class="agy-cp-button" data-cp-action="import-opencode" data-cp-lock>Import from opencode.json</button></div></details>' +
       '<p class="agy-cp-privacy">Keys, custom headers and conversations are stored in this WebView’s localStorage. Other scripts running here can read them. Do not use untrusted extensions or share exports containing secrets.</p></div></section>';
     cpDoc.body.appendChild(root);
     refs = {
-      active: find('active'), profiles: find('profiles'), history: find('history'), messages: find('messages'),
+      active: find('active'), quickModel: find('quick-model'), agentMode: find('agent-mode'), agentPrompt: find('agent-prompt'), modelInfo: find('model-info'), profiles: find('profiles'), history: find('history'), messages: find('messages'),
       prompt: find('prompt'), send: find('send'), status: find('status'), providerStatus: find('provider-status'),
       providerLabel: find('provider-label'), form: find('profile-form'), models: find('models'), template: find('template'),
       chatPanel: find('chat-panel'), providersPanel: find('providers-panel'), transfer: find('transfer'),
@@ -876,6 +1235,8 @@ var cpUI = (function () {
     loadDraft(cpStore.active() || cpStore.create('openai'));
     root.addEventListener('click', function (event) {
       var button = event.target.closest('[data-cp-action]');
+      var effort = event.target.closest('[data-cp-effort]');
+      if (effort && !effort.disabled && !busy) safely(function () { var active = cpStore.active(); cpStore.setReasoning(active.id, effort.dataset.cpEffort); status('Reasoning set to ' + effort.textContent + '. Provider support is required.'); });
       if (!button || button.disabled) return;
       var name = button.dataset.cpAction;
       if (name === 'close' || name === 'backdrop') close();
@@ -888,14 +1249,27 @@ var cpUI = (function () {
       else if (name === 'fetch-models') probe('models');
       else if (name === 'test') probe('test');
       else if (name === 'export') exportConfig();
+      else if (name === 'export-opencode') exportConfig('opencode');
       else if (name === 'import') importConfig(refs.transfer.value);
+      else if (name === 'import-opencode') importConfig(refs.transfer.value, 'opencode');
+      else if (name === 'save-agent-prompt') safely(function () { cpStore.saveAgentPrompt(refs.agentMode.value, refs.agentPrompt.value); agentPromptDirty = false; status('Mode prompt saved.', 'success'); });
+      else if (name === 'add-model') safely(function () {
+        draft = readDraft(); fillModel(null); modelOptions(); dirty = true; field('model').focus();
+        status('Enter the new model ID and options, then Save profile.', 'info', true);
+      });
+      else if (name === 'remove-model') safely(function () {
+        draft.models = draft.models.filter(function (m) { return m.modelId !== editingModelId; });
+        draft.model = draft.models[0] ? draft.models[0].modelId : '';
+        fillModel(draft.models[0] || null); modelOptions(); dirty = true;
+        status('Model removed from draft. Save profile to apply.', 'info', true);
+      });
       else if (name === 'choose-file') refs.file.click();
       else if (name === 'copy-config') cpCopyText(refs.transfer.value, button);
       else if (name === 'download') safely(function () {
         if (!refs.transfer.value.trim()) { exportConfig(); return; }
         if (transferUrl) cpGlobal.URL.revokeObjectURL(transferUrl);
         transferUrl = cpGlobal.URL.createObjectURL(new Blob([refs.transfer.value], { type: 'application/json' }));
-        var link = cpElement('a'); link.href = transferUrl; link.download = 'agy-custom-providers.json'; root.appendChild(link); link.click(); link.remove();
+        var link = cpElement('a'); link.href = transferUrl; link.download = transferFormat === 'opencode' ? 'opencode.json' : 'agy-custom-providers.json'; root.appendChild(link); link.click(); link.remove();
         status('Download requested. If your WebView blocks file downloads, use Copy JSON instead.', 'info', true);
       });
     });
@@ -909,6 +1283,9 @@ var cpUI = (function () {
       });
     });
     refs.active.addEventListener('change', function () { safely(function () { cpStore.setActive(refs.active.value); status('Provider selected. Conversations stay separate for each profile.'); }); });
+    refs.quickModel.addEventListener('change', function () { safely(function () { var active = cpStore.active(); cpStore.setModel(active.id, refs.quickModel.value); status('Model selected for the next message.'); }); });
+    refs.agentMode.addEventListener('change', function () { safely(function () { cpStore.setAgentMode(refs.agentMode.value); status('Mode preset changed for the next message.'); }); });
+    refs.agentPrompt.addEventListener('input', function () { agentPromptDirty = true; });
     refs.profiles.addEventListener('change', function () {
       if (!discardDraft()) { refresh(); return; }
       var p = cpStore.get(refs.profiles.value); if (p) loadDraft(p);
@@ -923,7 +1300,10 @@ var cpUI = (function () {
       }
     });
     field('protocol').addEventListener('change', function () { dirty = true; field('temperature').max = field('protocol').value === 'anthropic' ? '1' : '2'; });
-    field('fetchedModel').addEventListener('change', function () { if (field('fetchedModel').value) { field('model').value = field('fetchedModel').value; dirty = true; } });
+    field('fetchedModel').addEventListener('change', function () {
+      var id = field('fetchedModel').value;
+      if (id) safely(function () { draft = readDraft(); draft.model = id; fillModel(cpSelectedModel(draft, id)); modelOptions(); dirty = true; });
+    });
     refs.form.addEventListener('submit', function (event) {
       event.preventDefault(); if (busy) return;
       safely(function () { var saved = cpStore.save(readDraft()); loadDraft(saved); status('Profile saved. ' + (cpStore.active().id === saved.id ? 'Ready to chat.' : 'Choose “Use in chat” to activate it.'), 'success', true); });
@@ -977,7 +1357,7 @@ var cpUI = (function () {
 /** Public entry points for Command Palette and other independent patches. */
 cpGlobal.AgyCustomProvider = Object.freeze({
   __installed: true,
-  version: '1.0.0',
+  version: '2.0.0',
   openPanel: function (tab) { cpUI.open(typeof tab === 'object' && tab ? tab.tab : tab); },
   togglePanel: function () { cpUI.toggle(); },
   closePanel: function () { cpUI.close(); },
@@ -987,11 +1367,19 @@ cpGlobal.AgyCustomProvider = Object.freeze({
   getTemplates: function () { return cpStore.templates(); },
   saveProvider: function (provider) { return cpStore.save(provider); },
   setActiveProvider: function (id) { return cpStore.setActive(id); },
+  setActiveModel: function (providerId, modelId) { return cpStore.setModel(providerId, modelId); },
+  setReasoningEffort: function (providerId, effort) { return cpStore.setReasoning(providerId, effort); },
+  getAgentModes: function () { return cpStore.agentModes(); },
+  getAgentMode: function () { return cpStore.agentMode(); },
+  setAgentMode: function (id) { return cpStore.setAgentMode(id); },
+  saveAgentPrompt: function (id, prompt) { return cpStore.saveAgentPrompt(id, prompt); },
   deleteProvider: function (id) { return cpStore.remove(id); },
   fetchModels: function (provider, opts) { return cpClient.fetchModels(provider, opts); },
   testConnection: function (provider, opts) { return cpClient.testConnection(provider, opts); },
   exportConfig: function (includeSecrets) { return cpStore.exportConfig(includeSecrets); },
-  importConfig: function (json) { return cpStore.importConfig(json); }
+  importConfig: function (json) { return cpStore.importConfig(json); },
+  exportOpenCode: function (includeSecrets) { return cpStore.exportOpenCode(includeSecrets); },
+  importOpenCode: function (json) { return cpStore.importOpenCode(json); }
 });
 
 /** Last fragment: stylesheet, optional launcher and a DOM-ready mount. */

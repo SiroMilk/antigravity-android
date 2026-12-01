@@ -63,16 +63,20 @@ function sanitizeSettings(input) {
   }
   return result;
 }
-function readSettings() {
-  try { return sanitizeSettings(JSON.parse(window.localStorage.getItem(STORAGE_KEY))); }
-  catch (e) { return copySettings(DEFAULTS); }
+function readSettings(fallback) {
+  try {
+    var value = JSON.parse(window.localStorage.getItem(STORAGE_KEY));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return copySettings(fallback || DEFAULTS);
+    return sanitizeSettings(value);
+  } catch (e) { return copySettings(fallback || DEFAULTS); }
 }
 
 var settings = readSettings();
 var state = {
   installed: false, destroyed: false, suspended: false, reducedMotion: false,
-  stage: null, visual: null, canvas: null, context: null, mediaHost: null,
-  scene: null, sceneId: '', media: null, pendingMedia: null, mediaRequest: 0,
+  stage: null, visual: null, canvas: null, context: null, mediaHost: null, dimLayer: null,
+  scene: null, sceneId: '', media: null, pendingMedia: null, mediaRequest: 0, selectingMedia: 0,
+  restoringKey: '', mediaRetryTimer: 0, mediaRetryCount: 0, mediaError: '',
   raf: 0, lastFrame: 0, time: 0, frames: 0, width: 0, height: 0, dpr: 1,
   averageDrawMs: 0, slowFrames: 0, quality: 1,
   saveTimer: 0, resizeTimer: 0, disposers: [],
@@ -115,8 +119,9 @@ function abortError() {
 }
 function cancelPendingMedia() {
   state.mediaRequest++;
+  window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0;
   if (state.pendingMedia) state.pendingMedia();
-  state.pendingMedia = null; state.restoringKey = '';
+  state.pendingMedia = null; state.restoringKey = ''; state.selectingMedia = 0;
 }
 
 /** Offline Canvas2D scenes. Gradients, city geometry and soft sprites are cached. */
@@ -429,7 +434,11 @@ function openMediaDB() {
       var db = request.result;
       if (done || state.destroyed) { db.close(); if (!done) fail(abortError()); return; }
       done = true; window.clearTimeout(timer); state.db = db;
-      db.onversionchange = function () { db.close(); state.db = null; state.dbPromise = null; };
+      function forgetConnection() {
+        if (state.db === db) { state.db = null; state.dbPromise = null; }
+      }
+      db.onversionchange = function () { db.close(); forgetConnection(); };
+      db.onclose = forgetConnection;
       resolve(db);
     };
   });
@@ -437,7 +446,7 @@ function openMediaDB() {
   state.dbPromise = state.dbPromise.catch(function (error) { state.dbPromise = null; throw error; });
   return state.dbPromise;
 }
-function mediaDBAction(action, value) {
+function mediaDBAction(action, value, reopened) {
   return openMediaDB().then(function (db) {
     if (state.destroyed) throw abortError();
     return new Promise(function (resolve, reject) {
@@ -451,7 +460,15 @@ function mediaDBAction(action, value) {
         tx.onerror = tx.onabort = function () {
           reject(new Error('Media could not be saved/read. Free some storage, or choose a smaller file.'));
         };
-      } catch (error) { reject(error); }
+      } catch (error) {
+        // WebView can close a connection while suspended. Do not keep returning
+        // the same stale db/resolved dbPromise on every subsequent retry.
+        if (!reopened && (error.name === 'InvalidStateError' || error.name === 'NotFoundError')) {
+          db.close();
+          if (state.db === db) { state.db = null; state.dbPromise = null; }
+          resolve(mediaDBAction(action, value, true));
+        } else reject(error);
+      }
     });
   });
 }
@@ -464,8 +481,10 @@ function queueMediaWrite(action, value, token) {
   return operation;
 }
 function disposeMedia(record) {
-  if (!record) return;
+  if (!record || record.disposed) return;
   record.disposed = true;
+  (record.disposers || []).forEach(function (dispose) { dispose(); });
+  record.disposers = []; record.blob = null;
   if (record.element) {
     record.element.onload = record.element.onerror = null;
     if (record.kind === 'video') record.element.pause();
@@ -482,13 +501,20 @@ function disposeMedia(record) {
 function releaseActiveMedia() {
   disposeMedia(state.media); state.media = null; state.playbackBlocked = false;
 }
-function loadMedia(url, kind, objectUrl, token) {
+function loadMedia(url, kind, objectUrl, token, blob) {
   return new Promise(function (resolve, reject) {
     var element = doc.createElement(kind === 'video' ? 'video' : 'img');
-    var record = { element: element, kind: kind, url: url, objectUrl: objectUrl, frozen: false, frozenCanvas: null, disposed: false };
+    var record = { element: element, kind: kind, url: url, objectUrl: objectUrl, blob: blob || null,
+      frozen: false, thawing: false, frozenCanvas: null, disposed: false, needsRecovery: false, disposers: [] };
     var settled = false;
     var readyEvent = kind === 'video' ? 'loadeddata' : 'load';
-    var timer = window.setTimeout(function () { finish(new Error('Media did not load. Check its URL, format and connection.')); }, 20000);
+    function timedOut() {
+      // A background decoder is allowed to sleep; its deadline is not a reason
+      // to discard the user's saved selection when Android resumes the app.
+      if (doc.hidden || state.suspended) { timer = window.setTimeout(timedOut, 20000); return; }
+      finish(new Error('Media did not load. Check its URL, format and connection.'));
+    }
+    var timer = window.setTimeout(timedOut, 20000);
     function cleanup() {
       window.clearTimeout(timer);
       element.removeEventListener(readyEvent, loaded); element.removeEventListener('error', failed);
@@ -520,15 +546,61 @@ function loadMedia(url, kind, objectUrl, token) {
   });
 }
 function selectionKey() { return settings.source + ':' + JSON.stringify(settings.media); }
+function resetMediaRecovery() {
+  window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0;
+  state.mediaRetryCount = 0; state.mediaError = '';
+}
+function scheduleMediaRecovery(message) {
+  if (state.destroyed || !settings.enabled || settings.source === 'preset') return;
+  state.mediaError = message;
+  setStatus(message + ' Your custom selection is kept; it will retry on resume or when available.', true);
+  // Bounded foreground backoff, never a hidden-tab polling loop. Lifecycle and
+  // online events grant a fresh retry budget even after all attempts fail.
+  if (state.mediaRetryTimer || doc.hidden || state.suspended || state.mediaRetryCount >= 5) return;
+  var key = selectionKey(), delay = Math.min(16000, 1000 * Math.pow(2, state.mediaRetryCount++));
+  state.mediaRetryTimer = window.setTimeout(function () {
+    state.mediaRetryTimer = 0;
+    if (!state.destroyed && key === selectionKey()) restoreMedia();
+  }, delay);
+}
 function mountMedia(record) {
   releaseActiveMedia();
+  resetMediaRecovery(); setStatus('');
   record.key = selectionKey(); state.media = record; state.restoringKey = '';
   if (state.mediaHost) state.mediaHost.appendChild(record.element);
-  record.element.onerror = function () {
-    if (state.media !== record || record.disposed || (record.kind === 'image' && !record.element.getAttribute('src'))) return;
-    setStatus('Media playback failed. Showing your offline scene instead.', true);
-    state.failedMediaKey = record.key; releaseActiveMedia(); applySettings();
-  };
+  function active() { return state.media === record && !record.disposed; }
+  function on(type, handler) {
+    record.element.addEventListener(type, handler);
+    record.disposers.push(function () { record.element.removeEventListener(type, handler); });
+  }
+  function failed(event) {
+    if (!active() || (record.kind === 'image' && record.frozen && !record.element.getAttribute('src'))) return;
+    if (event.type === 'emptied' && record.element.readyState > 0) return;
+    if (event.type === 'stalled' && record.element.readyState >= 3 && !record.element.paused) return;
+    record.needsRecovery = true; record.thawing = false;
+    // Keep the current frame/snapshot and its Blob URL alive until a replacement
+    // has actually decoded. A transient decoder error is NOT a preset choice.
+    scheduleMediaRecovery('Custom media playback was interrupted.');
+  }
+  function ready() {
+    if (!active()) return;
+    if (record.kind === 'video' && (record.element.error || record.element.readyState < 2)) return;
+    if (record.needsRecovery) { record.needsRecovery = false; resetMediaRecovery(); setStatus(''); }
+    if (record.kind === 'image' && record.thawing) {
+      record.thawing = false; record.frozen = false; record.element.hidden = false;
+      if (record.frozenCanvas) record.frozenCanvas.hidden = true;
+      if (!settings.enabled || doc.hidden || state.suspended || state.reducedMotion) freezeImage(record);
+    }
+  }
+  on('error', failed);
+  if (record.kind === 'video') {
+    on('stalled', failed); on('emptied', failed); on('loadeddata', ready); on('playing', ready); on('timeupdate', ready);
+    on('ended', function () {
+      if (!active()) return;
+      try { record.element.currentTime = 0; } catch (e) { /* Resume can reload an empty decoder. */ }
+      syncMediaPlayback();
+    });
+  } else on('load', ready);
 }
 function freezeImage(record) {
   if (record.frozen || !record.element.naturalWidth || !state.width || !state.mediaHost) return;
@@ -540,6 +612,7 @@ function freezeImage(record) {
   }
   // Never read pixels or export this canvas; cross-origin images may taint it.
   var c = snapshot.getContext('2d');
+  if (!c) return;
   c.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
   c.clearRect(0, 0, w, h);
   var scale = Math.max(w / record.element.naturalWidth, h / record.element.naturalHeight);
@@ -548,7 +621,7 @@ function freezeImage(record) {
   catch (e) { return; }
   snapshot.className = 'agy-anime-media-element'; snapshot.hidden = false;
   if (!snapshot.parentNode) state.mediaHost.appendChild(snapshot);
-  record.frozenCanvas = snapshot; record.frozen = true;
+  record.frozenCanvas = snapshot; record.frozen = true; record.thawing = false;
   record.element.hidden = true; record.element.removeAttribute('src');
 }
 function syncMediaPlayback() {
@@ -556,29 +629,27 @@ function syncMediaPlayback() {
   if (!record || record.disposed) return;
   var paused = !settings.enabled || doc.hidden || state.suspended || state.reducedMotion;
   if (record.kind === 'video') {
+    var playRequest = record.playRequest = (record.playRequest || 0) + 1;
     record.element.playbackRate = settings.speed;
     if (paused) { record.element.pause(); return; }
-    var attempt = record.element.play();
+    if (record.element.error || !record.element.getAttribute('src')) return;
+    var attempt;
+    try { attempt = record.element.play(); }
+    catch (e) { state.playbackBlocked = true; updatePanelStatus(); return; }
     if (attempt && attempt.then) attempt.then(function () {
-      if (state.media !== record) return;
+      if (state.media !== record || record.playRequest !== playRequest) return;
       state.playbackBlocked = false;
       // A visibility event may have arrived before play() settled.
       if (!settings.enabled || doc.hidden || state.suspended || state.reducedMotion) record.element.pause();
       updatePanelStatus();
     }).catch(function () {
-      if (state.media === record && !doc.hidden && settings.enabled && !state.suspended && !state.reducedMotion) {
+      if (state.media === record && record.playRequest === playRequest && !doc.hidden && settings.enabled && !state.suspended && !state.reducedMotion) {
         state.playbackBlocked = true; updatePanelStatus();
       }
     });
   } else if (paused) freezeImage(record);
-  else if (record.frozen) {
-    record.frozen = false;
-    record.element.onload = function () {
-      if (state.media !== record || record.disposed) return;
-      record.element.hidden = false;
-      if (record.frozenCanvas) record.frozenCanvas.hidden = true;
-      if (doc.hidden || state.suspended || state.reducedMotion) freezeImage(record);
-    };
+  else if (record.frozen && !record.thawing && !record.needsRecovery) {
+    record.thawing = true;
     record.element.src = record.url;
   }
 }
@@ -591,19 +662,26 @@ function setMediaFile(file) {
     kind = mediaKind(file.name || '', file.type);
   } catch (error) { return Promise.reject(error); }
   cancelPendingMedia();
-  var token = state.mediaRequest;
+  var token = state.mediaRequest; state.selectingMedia = token;
   var record;
-  return loadMedia(URL.createObjectURL(file), kind, true, token).then(function (loaded) {
+  return loadMedia(URL.createObjectURL(file), kind, true, token, file).then(function (loaded) {
     record = loaded;
     return queueMediaWrite('put', { blob: file, name: (file.name || 'Anime media').slice(0, 180), kind: kind, type: file.type }, token);
   }).then(function () {
     if (token !== state.mediaRequest || state.destroyed) throw abortError();
     settings.source = 'file'; settings.enabled = true;
     settings.media = { name: (file.name || 'Anime media').slice(0, 180), kind: kind, type: file.type, url: '', updated: Date.now() };
-    state.failedMediaKey = ''; mountMedia(record); record = null;
+    state.selectingMedia = 0; mountMedia(record); record = null;
+    try {
+      var storage = window.navigator.storage;
+      if (storage && typeof storage.persist === 'function') storage.persist().catch(function () {});
+    } catch (e) { /* Best effort; persisted() is not guaranteed by the host. */ }
     setStatus('Saved on this device. Your media will be here after reload.');
     applySettings(); announceChange(true); return copySettings(settings);
-  }).catch(function (error) { if (record) disposeMedia(record); throw error; });
+  }).catch(function (error) {
+    if (state.selectingMedia === token) state.selectingMedia = 0;
+    if (record) disposeMedia(record); throw error;
+  });
 }
 function setMediaUrl(value, requestedKind) {
   if (state.destroyed) return Promise.reject(abortError());
@@ -613,27 +691,35 @@ function setMediaUrl(value, requestedKind) {
     kind = requestedKind === 'video' || requestedKind === 'image' ? requestedKind : (/\.(mp4|webm)$/i.test(new URL(url).pathname) ? 'video' : 'image');
   } catch (error) { return Promise.reject(error); }
   cancelPendingMedia();
-  var token = state.mediaRequest;
+  var token = state.mediaRequest; state.selectingMedia = token;
   return loadMedia(url, kind, false, token).then(function (record) {
     if (token !== state.mediaRequest || state.destroyed) { disposeMedia(record); throw abortError(); }
     settings.source = 'url'; settings.enabled = true;
     settings.media = { name: 'Online ' + (kind === 'video' ? 'video' : 'image'), kind: kind, type: '', url: url, updated: Date.now() };
-    state.failedMediaKey = ''; mountMedia(record);
+    state.selectingMedia = 0; mountMedia(record);
     setStatus('URL saved. Online media still needs a connection; local files work offline.');
     applySettings(); announceChange(true); return copySettings(settings);
-  });
+  }).catch(function (error) { if (state.selectingMedia === token) state.selectingMedia = 0; throw error; });
 }
 function restoreMedia() {
   var key = selectionKey();
-  if (state.restoringKey === key || state.failedMediaKey === key || !settings.media || !settings.enabled || doc.hidden || state.suspended) return;
+  if (state.restoringKey === key || state.mediaRetryTimer || state.selectingMedia || !settings.media ||
+      settings.source === 'preset' || !settings.enabled || doc.hidden || state.suspended || state.destroyed ||
+      (state.media && state.media.key === key && !state.media.needsRecovery)) return;
   cancelPendingMedia(); state.restoringKey = key;
   var token = state.mediaRequest, meta = copySettings(settings.media), source = settings.source;
-  var operation = source === 'file' ? mediaDBAction('get') : Promise.resolve(null);
+  var retained = state.media && state.media.key === key ? state.media.blob : null;
+  var operation = source === 'file' ? mediaDBAction('get').catch(function (error) {
+    if (retained) return { blob: retained, name: meta.name };
+    throw error;
+  }) : Promise.resolve(null);
   operation.then(function (saved) {
     if (token !== state.mediaRequest || state.destroyed) throw abortError();
     if (source === 'file') {
+      if ((!saved || !(saved.blob instanceof Blob)) && retained) saved = { blob: retained, name: meta.name };
       if (!saved || !(saved.blob instanceof Blob)) throw new Error('Saved media is missing. Please choose the file again.');
-      return loadMedia(URL.createObjectURL(saved.blob), mediaKind(saved.name || meta.name, saved.blob.type), true, token);
+      var kind = mediaKind(saved.name || meta.name, saved.blob.type);
+      return loadMedia(URL.createObjectURL(saved.blob), kind, true, token, saved.blob);
     }
     return loadMedia(validateMediaUrl(meta.url), meta.kind, false, token);
   }).then(function (record) {
@@ -641,9 +727,8 @@ function restoreMedia() {
     mountMedia(record); applySettings();
   }).catch(function (error) {
     if (token !== state.mediaRequest || state.destroyed || error.name === 'AbortError') return;
-    state.restoringKey = ''; state.failedMediaKey = key;
-    setStatus(error.message + ' Showing the offline scene instead.', true);
-    applySettings();
+    state.restoringKey = '';
+    scheduleMediaRecovery(error.message);
   });
 }
 function clearSavedMedia() {
@@ -789,7 +874,7 @@ function buildPanel() {
     uiOperation(setMediaUrl(panel.querySelector('#agy-anime-url').value, panel.querySelector('#agy-anime-kind').value));
   });
   listen(panel.querySelector('#agy-anime-clear'), 'click', function () { uiOperation(clearSavedMedia()); });
-  listen(panel.querySelector('#agy-anime-play'), 'click', syncMediaPlayback);
+  listen(panel.querySelector('#agy-anime-play'), 'click', resumeWallpaper);
   listen(panel, 'keydown', function (event) {
     event.stopPropagation();
     if (event.key === 'Escape') { event.preventDefault(); closePanel(); return; }
@@ -889,7 +974,7 @@ function resizeStage(force) {
   }
 }
 function ensureScene() {
-  if (state.media || !settings.enabled || !state.context) return;
+  if (settings.source !== 'preset' || state.media || !settings.enabled || !state.context) return;
   resizeStage(false);
   if (state.scene && state.sceneId === settings.preset) return;
   releaseScene();
@@ -907,7 +992,7 @@ function paintStill() {
   catch (error) { state.renderFailed = true; setStatus('The scene could not render. Try another preset.', true); }
 }
 function shouldAnimate() {
-  return settings.enabled && !state.destroyed && !doc.hidden && !state.suspended && !state.reducedMotion && !state.media && !!state.scene && !state.renderFailed;
+  return settings.source === 'preset' && settings.enabled && !state.destroyed && !doc.hidden && !state.suspended && !state.reducedMotion && !state.media && !!state.scene && !state.renderFailed;
 }
 function renderFrame(now) {
   state.raf = 0;
@@ -944,15 +1029,59 @@ function syncMotion() {
   } else stopFrames();
   updatePanelStatus();
 }
+function repairWallpaperDom() {
+  if (!state.installed || state.destroyed || !doc.body) return;
+  var html = doc.documentElement;
+  // Theme renders may replace className/cssText. Repair only our own properties,
+  // and only when different: unconditional writes would feed theme observers.
+  ['agy-anime-enabled', 'agy-anime-glass'].forEach(function (name, index) {
+    var enabled = settings.enabled && (!index || settings.glass);
+    if (html.classList.contains(name) !== enabled) html.classList.toggle(name, enabled);
+  });
+  var variables = { '--agy-anime-opacity': String(settings.opacity), '--agy-anime-dim': String(settings.dim), '--agy-anime-blur': settings.blur + 'px' };
+  Object.keys(variables).forEach(function (name) {
+    if (html.style.getPropertyValue(name) !== variables[name]) html.style.setProperty(name, variables[name]);
+  });
+  if (state.stage.parentNode !== doc.body) doc.body.insertBefore(state.stage, doc.body.firstChild);
+  if (state.visual.parentNode !== state.stage) state.stage.appendChild(state.visual);
+  if (state.canvas.parentNode !== state.visual) state.visual.appendChild(state.canvas);
+  if (state.mediaHost.parentNode !== state.visual) state.visual.appendChild(state.mediaHost);
+  if (state.dimLayer.parentNode !== state.stage) state.stage.appendChild(state.dimLayer);
+  if (state.media) {
+    if (state.media.element.parentNode !== state.mediaHost) state.mediaHost.appendChild(state.media.element);
+    if (state.media.frozenCanvas && state.media.frozenCanvas.parentNode !== state.mediaHost) state.mediaHost.appendChild(state.media.frozenCanvas);
+  }
+  [state.fab, state.panel].forEach(function (element) {
+    if (element && element.parentNode !== doc.body) doc.body.appendChild(element);
+  });
+  function hidden(element, value) { if (element.hidden !== value) element.hidden = value; }
+  hidden(state.stage, !settings.enabled); hidden(state.visual, false); hidden(state.dimLayer, false);
+  hidden(state.canvas, settings.source !== 'preset' || !!state.media); hidden(state.mediaHost, !state.media);
+}
+function observeWallpaperDom() {
+  if (!window.MutationObserver) return;
+  var body;
+  var observer = new window.MutationObserver(function () {
+    if (state.destroyed) return;
+    if (body !== doc.body) observe();
+    repairWallpaperDom();
+  });
+  function observe() {
+    observer.disconnect(); body = doc.body;
+    observer.observe(doc.documentElement, { attributes: true, attributeFilter: ['class', 'style'], childList: true });
+    if (body) observer.observe(body, { attributes: true, attributeFilter: ['class'], childList: true });
+    [state.stage, state.visual, state.mediaHost].forEach(function (element) {
+      observer.observe(element, { childList: true, attributes: true, attributeFilter: ['hidden'] });
+    });
+    [state.canvas, state.dimLayer].forEach(function (element) {
+      observer.observe(element, { attributes: true, attributeFilter: ['hidden'] });
+    });
+  }
+  observe(); state.disposers.push(function () { observer.disconnect(); });
+}
 function applySettings() {
   if (!state.installed || state.destroyed) return;
-  var html = doc.documentElement;
-  html.classList.toggle('agy-anime-enabled', settings.enabled);
-  html.classList.toggle('agy-anime-glass', settings.enabled && settings.glass);
-  html.style.setProperty('--agy-anime-opacity', String(settings.opacity));
-  html.style.setProperty('--agy-anime-dim', String(settings.dim));
-  html.style.setProperty('--agy-anime-blur', settings.blur + 'px');
-  state.stage.hidden = !settings.enabled;
+  repairWallpaperDom();
   if (!settings.enabled) {
     stopFrames(); releaseActiveMedia(); releaseScene();
     state.canvas.width = state.canvas.height = 1;
@@ -960,19 +1089,17 @@ function applySettings() {
   }
   if (state.media && (settings.source === 'preset' || state.media.key !== selectionKey())) releaseActiveMedia();
   resizeStage(false);
-  if (state.media) releaseScene();
-  else {
+  if (settings.source === 'preset') {
     ensureScene(); paintStill();
-    if (settings.source !== 'preset') restoreMedia();
-  }
-  state.canvas.hidden = !!state.media;
+  } else { releaseScene(); restoreMedia(); }
+  state.canvas.hidden = settings.source !== 'preset' || !!state.media;
   state.mediaHost.hidden = !state.media;
   syncMotion(); syncPanel();
 }
 function setPreset(id) {
   if (!isPreset(id)) throw new RangeError('Unknown anime preset: ' + String(id));
   if (state.destroyed) return copySettings(settings);
-  cancelPendingMedia(); state.restoringKey = ''; state.failedMediaKey = '';
+  cancelPendingMedia(); resetMediaRecovery();
   settings.preset = id; settings.source = 'preset'; settings.media = null; settings.enabled = true;
   state.renderFailed = false; releaseScene(); setStatus('');
   applySettings(); announceChange(true); return copySettings(settings);
@@ -981,7 +1108,7 @@ function setEnabled(enabled) {
   if (state.destroyed) return copySettings(settings);
   settings.enabled = !!enabled;
   if (!settings.enabled) { cancelPendingMedia(); state.restoringKey = ''; }
-  else state.failedMediaKey = '';
+  else resetMediaRecovery();
   applySettings(); announceChange(true); return copySettings(settings);
 }
 function setOptions(options) {
@@ -992,6 +1119,20 @@ function setOptions(options) {
   });
   settings = sanitizeSettings(next);
   applySettings(); announceChange(false); return copySettings(settings);
+}
+function resumeWallpaper() {
+  if (state.destroyed) return;
+  // Only restart background restoration, never a newer user import. An old
+  // IndexedDB/decoder promise may otherwise remain stuck after WebView resume.
+  if (state.restoringKey && !state.selectingMedia) cancelPendingMedia();
+  resetMediaRecovery();
+  var record = state.media;
+  if (record && settings.source !== 'preset') {
+    var element = record.element;
+    if (record.kind === 'video' ? (element.error || !element.getAttribute('src') || element.readyState === 0) :
+        (!record.frozen && (!element.getAttribute('src') || (element.complete && !element.naturalWidth)))) record.needsRecovery = true;
+  }
+  applySettings();
 }
 function install() {
   if (state.installed || state.destroyed || !doc.body) return;
@@ -1004,23 +1145,26 @@ function install() {
   var dim = doc.createElement('div'); dim.className = 'agy-anime-dim';
   visual.appendChild(canvas); visual.appendChild(media); stage.appendChild(visual); stage.appendChild(dim);
   doc.body.insertBefore(stage, doc.body.firstChild);
-  state.stage = stage; state.visual = visual; state.canvas = canvas; state.mediaHost = media;
+  state.stage = stage; state.visual = visual; state.canvas = canvas; state.mediaHost = media; state.dimLayer = dim;
   if (state.media) media.appendChild(state.media.element);
   state.context = canvas.getContext('2d', { alpha: false });
   if (!state.context) setStatus('Canvas effects are not supported. You can still choose custom media.', true);
   try { if (window.navigator.connection && window.navigator.connection.saveData) state.quality = 0.7; } catch (e) {}
   createFloatingButton();
+  observeWallpaperDom();
   listen(doc, 'visibilitychange', function () {
-    if (doc.hidden) persistSettings(true);
-    if (!doc.hidden && settings.enabled && settings.source !== 'preset' && !state.media) applySettings();
-    else syncMotion();
+    if (doc.hidden) {
+      persistSettings(true); window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0; syncMotion();
+    } else { state.suspended = false; resumeWallpaper(); }
   });
-  listen(window, 'pagehide', function () { state.suspended = true; persistSettings(true); syncMotion(); });
+  listen(window, 'pagehide', function () {
+    state.suspended = true; persistSettings(true);
+    window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0; syncMotion();
+  });
   listen(window, 'pageshow', function () {
-    state.suspended = false;
-    if (settings.enabled && settings.source !== 'preset' && !state.media) applySettings();
-    else syncMotion();
+    state.suspended = false; resumeWallpaper();
   });
+  listen(window, 'online', resumeWallpaper);
   function resized() {
     positionFloatingButton();
     window.clearTimeout(state.resizeTimer);
@@ -1043,8 +1187,10 @@ function install() {
   }
   listen(window, 'storage', function (event) {
     if (event.key !== STORAGE_KEY && event.key !== null) return;
-    cancelPendingMedia(); state.restoringKey = ''; state.failedMediaKey = '';
-    settings = readSettings(); applySettings();
+    var next = readSettings(settings);
+    if (JSON.stringify(next) === JSON.stringify(settings)) return;
+    cancelPendingMedia(); resetMediaRecovery();
+    settings = next; applySettings();
   });
   applySettings();
   if (state.wantPanel) { state.wantPanel = false; openPanel(); }
@@ -1079,7 +1225,7 @@ window.AgyAnimeWallpaper = {
   clearMedia: clearSavedMedia,
   getSettings: function () { return copySettings(settings); },
   getPresets: function () { return copySettings(PRESETS); },
-  resumeMedia: syncMediaPlayback,
+  resumeMedia: resumeWallpaper,
   destroy: destroy,
   probe: function () {
     return {
@@ -1089,7 +1235,9 @@ window.AgyAnimeWallpaper = {
       drawMs: Math.round(state.averageDrawMs * 100) / 100,
       width: state.width, height: state.height, dpr: state.dpr, quality: state.quality,
       mediaLoaded: !!state.media, loading: !!state.pendingMedia || !!state.restoringKey,
-      playbackBlocked: state.playbackBlocked
+      playbackBlocked: state.playbackBlocked,
+      recovering: !!state.mediaRetryTimer || !!state.restoringKey || !!(state.media && state.media.needsRecovery),
+      mediaError: state.mediaError
     };
   }
 };

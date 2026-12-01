@@ -79,15 +79,27 @@ var cpClient = (function () {
   function buildBody(profile, messages, opts) {
     if (!Array.isArray(messages) || !messages.length || messages.length > 400) throw new Error('Pass between 1 and 400 text messages.');
     var system = opts.systemPrompt !== undefined ? cpText(opts.systemPrompt, 100000) : profile.systemPrompt;
+    if (opts.agentMode) {
+      var mode = cpStore.agentModes().filter(function (m) { return m.id === opts.agentMode; })[0];
+      if (!mode) throw new Error('Unknown agent mode.');
+      system = [mode.systemPrompt, system].filter(Boolean).join('\n\n');
+    }
     var items = messages.map(function (m) {
       if (!m || !/^(system|developer|user|assistant)$/.test(m.role)) throw new Error('Supported message roles: system, developer, user, assistant.');
       return { role: m.role, content: textContent(m.content) };
     });
-    var body = { model: cpText(opts.model || profile.model, 500).trim(), stream: opts.stream !== false };
+    var modelId = cpText(opts.model || profile.model, 500).trim();
+    if (!modelId) throw new Error('Choose a model ID in Providers before sending a message.');
+    var model = cpSelectedModel(profile, modelId);
+    var body = { model: modelId, stream: opts.stream !== false && model.capabilities.streaming };
     if (!body.model) throw new Error('Choose a model ID in Providers before sending a message.');
-    body.max_tokens = cpNumber(opts.maxTokens, profile.maxTokens, 1, 1000000, true, 'Max tokens');
-    var temperature = cpNumber(opts.temperature, profile.temperature, 0, profile.protocol === 'anthropic' ? 1 : 2, false, 'Temperature');
+    body.max_tokens = cpNumber(opts.maxOutputTokens === undefined ? opts.maxTokens : opts.maxOutputTokens, model.maxOutputTokens, 1, 1000000, true, 'Max tokens');
+    var temperature = cpNumber(opts.temperature, model.temperature, 0, profile.protocol === 'anthropic' ? 1 : 2, false, 'Temperature');
     if (temperature !== null) body.temperature = temperature;
+    var topP = cpNumber(opts.topP, model.topP, 0, 1, false, 'Top P');
+    if (topP !== null) body.top_p = topP;
+    var effort = opts.reasoningEffort === undefined ? model.reasoningEffort : opts.reasoningEffort;
+    if (cpEfforts.indexOf(effort) < 0) throw new Error('Invalid reasoning effort.');
     if (profile.protocol === 'anthropic') {
       var parts = system ? [system] : [];
       body.messages = [];
@@ -100,10 +112,42 @@ var cpClient = (function () {
         }
       });
       if (parts.length) body.system = parts.join('\n\n');
+      if (model.capabilities.thinking && effort !== 'none') {
+        var budgets = { low: 1024, medium: 4096, high: 8192, xhigh: 16384 };
+        var budget = cpNumber(opts.thinkingBudget, model.thinkingBudget, 0, 1000000, true, 'Thinking budget');
+        if (budget === null) budget = Math.min(budgets[effort], body.max_tokens - 1);
+        body.thinking = { type: 'enabled', budget_tokens: budget };
+      }
     } else {
       body.messages = system ? [{ role: 'system', content: system }].concat(items) : items;
+      ['frequencyPenalty', 'presencePenalty'].forEach(function (key) {
+        var val = cpNumber(opts[key], model[key], -2, 2, false, key);
+        if (val !== null) body[key === 'frequencyPenalty' ? 'frequency_penalty' : 'presence_penalty'] = val;
+      });
+      if (model.capabilities.thinking && effort !== 'none') body.reasoning_effort = effort;
+      // Official reasoning models reject the legacy max_tokens field.
+      if (new URL(profile.baseUrl).hostname === 'api.openai.com' && /^(?:o\d|gpt-[5-9])/.test(modelId)) {
+        body.max_completion_tokens = body.max_tokens; delete body.max_tokens;
+      }
+      if (body.stream) body.stream_options = { include_usage: true };
     }
     if (!items.some(function (m) { return m.role === 'user'; })) throw new Error('At least one user message is required.');
+    var extra = cpMerge(model.extraBody, cpJsonObject(opts.extraBody));
+    // Routing, transcript and streaming are owned by this client, not extraBody.
+    ['model', 'messages', 'system', 'stream'].forEach(function (key) { if (Object.prototype.hasOwnProperty.call(extra, key)) throw new Error('extraBody cannot override ' + key + '; use the matching chat option.'); });
+    body = cpMerge(body, extra);
+    if (profile.protocol === 'openai' && Object.prototype.hasOwnProperty.call(extra, 'max_completion_tokens')) delete body.max_tokens;
+    else if (profile.protocol === 'openai' && Object.prototype.hasOwnProperty.call(extra, 'max_tokens')) delete body.max_completion_tokens;
+    if (profile.protocol === 'anthropic') {
+      if (body.thinking && body.thinking.type !== 'enabled') delete body.thinking.budget_tokens;
+      if (body.thinking && (body.thinking.type === 'enabled' || body.thinking.type === 'adaptive')) {
+        delete body.temperature; delete body.top_p; delete body.top_k;
+      }
+      if (body.thinking && body.thinking.type === 'enabled') {
+        var n = body.thinking.budget_tokens;
+        if (!Number.isInteger(n) || n < 1024 || n >= body.max_tokens) throw new Error('Anthropic thinking budget must be at least 1024 and below max output tokens.');
+      }
+    }
     return body;
   }
   // Incremental line parsing accepts LF, CRLF (even split across chunks), and CR.
@@ -204,14 +248,38 @@ var cpClient = (function () {
       var profile = resolveProfile(opts.provider || opts.providerId);
       var body = buildBody(profile, messages, opts);
       var request = begin(profile, profile.protocol === 'anthropic' ? '/messages' : '/chat/completions', body, opts);
-      var result = { content: '', model: body.model, providerId: profile.id, usage: null, finishReason: null };
+      var startedAt = Date.now(), firstTokenAt = null;
+      var result = { content: '', reasoning: '', model: body.model, providerId: profile.id, usage: null, finishReason: null, latencyMs: null, tokensPerSecond: null };
       var terminal = false;
+      function stamp() { if (firstTokenAt === null) firstTokenAt = Date.now(); }
       function append(text) {
-        if (!text) return;
+        if (!text || typeof text !== 'string') return;
+        stamp();
         result.content += text;
         if (result.content.length > 2000000) throw new Error('Provider response exceeds the 2 MB safety limit.');
         if (typeof opts.onToken === 'function') opts.onToken(text, result.content);
       }
+      function appendReasoning(text) {
+        if (!text || typeof text !== 'string') return;
+        stamp(); result.reasoning += text;
+        if (result.reasoning.length > 2000000) throw new Error('Provider reasoning exceeds the 2 MB safety limit.');
+        if (typeof opts.onReasoning === 'function') opts.onReasoning(text, result.reasoning);
+      }
+      function reasoning(delta) {
+        // Providers sometimes send both a summary and details for the same tokens.
+        var text = delta.reasoning_content || delta.reasoning || delta.reasoning_text || delta.thinking;
+        if (typeof text === 'string') appendReasoning(text);
+        else if (Array.isArray(delta.reasoning_details)) delta.reasoning_details.forEach(function (item) {
+          if (item && (item.type === 'reasoning.text' || item.type === 'reasoning.summary')) appendReasoning(item.text || item.summary);
+        });
+      }
+      function block(item) {
+        if (!item) return;
+        if (item.type === 'text' || item.type === 'output_text') append(item.text);
+        if (item.type === 'thinking') appendReasoning(item.thinking);
+        if (item.type === 'tool_use') throw new Error('This text chat has no tool runner. Disable tools / tool_choice in extraBody or use the main agent.');
+      }
+      function hasTools(message) { return (Array.isArray(message.tool_calls) ? message.tool_calls.length > 0 : !!message.tool_calls) || !!message.function_call; }
       function consume(event, data) {
         if (data.trim() === '[DONE]') { terminal = true; return false; }
         var json;
@@ -220,18 +288,28 @@ var cpClient = (function () {
         if (event === 'error' || json.error || json.type === 'error') throw new Error(safeError(profile, (json.error && (json.error.message || json.error)) || json.message || 'Provider stream error.'));
         if (json.model) result.model = json.model;
         if (json.usage) result.usage = Object.assign({}, result.usage || {}, json.usage);
+        if (/^response\.(reasoning_summary_text|reasoning_text)\.delta$/.test(json.type)) appendReasoning(json.delta);
+        if (json.type === 'response.output_text.delta') append(json.delta);
+        if (json.type === 'response.failed' || json.type === 'response.incomplete') throw new Error('Provider response failed or was incomplete.');
+        if (json.type === 'response.completed') {
+          if (json.response && json.response.usage) result.usage = json.response.usage;
+          terminal = true; return false;
+        }
         if (profile.protocol === 'anthropic') {
           if (json.type === 'message_start' && json.message) {
             if (json.message.model) result.model = json.message.model;
             if (json.message.usage) result.usage = Object.assign({}, result.usage || {}, json.message.usage);
           }
-          if (json.type === 'content_block_start' && json.content_block && json.content_block.type === 'text') append(json.content_block.text);
+          if (json.type === 'content_block_start') block(json.content_block);
           if (json.type === 'content_block_delta' && json.delta && json.delta.type === 'text_delta') append(json.delta.text);
+          if (json.type === 'content_block_delta' && json.delta && json.delta.type === 'thinking_delta') appendReasoning(json.delta.thinking);
           if (json.type === 'message_delta' && json.delta) result.finishReason = json.delta.stop_reason || result.finishReason;
           if (json.type === 'message_stop') { terminal = true; return false; }
         } else if (Array.isArray(json.choices) && json.choices[0]) {
           var choice = json.choices[0];
           var delta = choice.delta || choice.message || {};
+          reasoning(delta);
+          if (hasTools(delta)) throw new Error('This text chat has no tool runner. Disable tools / tool_choice in extraBody or use the main agent.');
           if (typeof delta.content === 'string') append(delta.content);
           if (typeof delta.refusal === 'string') append(delta.refusal);
           if (choice.finish_reason) result.finishReason = choice.finish_reason;
@@ -250,14 +328,23 @@ var cpClient = (function () {
           if (json.model) result.model = json.model;
           result.usage = json.usage || null;
           if (profile.protocol === 'anthropic' && Array.isArray(json.content)) {
-            json.content.forEach(function (block) { if (block.type === 'text') append(block.text); });
+            json.content.forEach(block);
             result.finishReason = json.stop_reason || null;
           } else if (Array.isArray(json.choices) && json.choices[0]) {
             var choice = json.choices[0];
+            if (choice.message) {
+              reasoning(choice.message);
+              if (hasTools(choice.message)) throw new Error('This text chat has no tool runner. Use the main agent for tool execution.');
+            }
             append(textContent((choice.message && (choice.message.content || choice.message.refusal)) || ''));
             result.finishReason = choice.finish_reason || null;
           } else throw new Error('The provider returned an unsupported chat response. Check the selected protocol.');
         }
+        result.durationMs = Math.max(1, Date.now() - startedAt);
+        result.latencyMs = Math.max(0, (firstTokenAt === null ? Date.now() : firstTokenAt) - startedAt);
+        var completion = result.usage && (result.usage.completion_tokens === undefined ? result.usage.output_tokens : result.usage.completion_tokens);
+        if (typeof completion === 'number' && isFinite(completion) && completion >= 0) result.tokensPerSecond = Math.round(completion / (result.durationMs / 1000) * 10) / 10;
+        if (typeof opts.onUsage === 'function' && result.usage) opts.onUsage(cpClone(result.usage));
         return result;
       } catch (err) { throw request.error(err); }
       finally { request.cleanup(); }

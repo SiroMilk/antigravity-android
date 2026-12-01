@@ -131,3 +131,70 @@ domTest('editing a profile during model discovery aborts and ignores stale model
     assert.equal(f.doc.querySelector('[data-cp-action="fetch-models"]').disabled, false);
   } finally { f.close(); }
 });
+
+domTest('header switches catalog models, reasoning and modes without opening Settings', () => {
+  const f = setup();
+  try {
+    const api = f.w.AgyCustomProvider;
+    const p = api.saveProvider({ ...api.getTemplates()[0], id: 'pro', model: 'one', models: [
+      { modelId: 'one', displayName: 'First' }, { modelId: 'two', displayName: 'Second', reasoningEffort: 'high' }
+    ] });
+    api.setActiveProvider(p.id); api.openPanel();
+    const model = f.doc.querySelector('#agy-cp-quick-model');
+    assert.ok(model);
+    model.value = 'two'; model.dispatchEvent(new f.w.Event('change', { bubbles: true }));
+    assert.equal(api.getActiveProvider().model, 'two');
+    f.doc.querySelector('[data-cp-effort="xhigh"]').click();
+    assert.equal(api.getActiveProvider().models[1].reasoningEffort, 'xhigh');
+    const mode = f.doc.querySelector('#agy-cp-agent-mode'); mode.value = 'plan';
+    mode.dispatchEvent(new f.w.Event('change', { bubbles: true }));
+    assert.equal(api.getAgentMode().id, 'plan');
+    assert.equal(f.doc.querySelector('#agy-cp-providers-panel').hidden, true);
+  } finally { f.close(); }
+});
+
+domTest('chat renders safe collapsible reasoning and persisted token/speed metrics', async () => {
+  const f = setup();
+  try {
+    const api = f.w.AgyCustomProvider;
+    api.saveProvider({ ...api.getTemplates()[0], id: 'metrics', model: 'one' });
+    let sent;
+    f.w.fetch = async (_url, init) => {
+      sent = JSON.parse(init.body);
+      return Response.json({ choices: [{ message: { content: 'Done', reasoning_content: '<img onerror=alert(1)>summary' } }], usage: { prompt_tokens: 12, completion_tokens: 6 } });
+    };
+    api.openPanel();
+    f.doc.querySelector('#agy-cp-prompt').value = 'Hi';
+    f.doc.querySelector('#agy-cp-chat-form').dispatchEvent(new f.w.Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const log = f.doc.querySelector('#agy-cp-messages');
+    assert.ok(log.querySelector('details.agy-cp-reasoning'));
+    assert.equal(log.querySelectorAll('img,[onerror]').length, 0);
+    assert.match(log.textContent, /12.*prompt.*6.*completion.*tok\/s.*ms/);
+    assert.match(sent.messages[0].content, /implement|engineer/i);
+    const saved = JSON.parse(f.w.localStorage.getItem('agy_custom_provider_history_v1'))[0].messages[1];
+    assert.match(saved.reasoning, /summary/);
+    assert.equal(saved.usage.prompt_tokens, 12);
+  } finally { f.close(); }
+});
+
+domTest('provider form saves per-model settings, adds models and imports OpenCode via explicit button', () => {
+  const f = setup();
+  try {
+    const api = f.w.AgyCustomProvider; api.openPanel('providers');
+    const form = f.doc.querySelector('#agy-cp-profile-form');
+    form.elements.namedItem('model').value = 'one';
+    form.elements.namedItem('displayName').value = 'First model';
+    form.elements.namedItem('contextWindow').value = '200000';
+    form.elements.namedItem('extraBody').value = '{"provider":{"order":["a"]}}';
+    form.dispatchEvent(new f.w.Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(api.getActiveProvider().models[0].contextWindow, 200000);
+    f.doc.querySelector('[data-cp-action="add-model"]').click();
+    form.elements.namedItem('model').value = 'two';
+    form.dispatchEvent(new f.w.Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(api.getActiveProvider().models.length, 2);
+    f.doc.querySelector('#agy-cp-transfer').value = JSON.stringify({ provider: { local: { options: { baseURL: 'http://localhost:11434/v1' }, models: { coder: { name: 'Local coder' } } } } });
+    f.doc.querySelector('[data-cp-action="import-opencode"]').click();
+    assert.equal(api.getActiveProvider().model, 'coder');
+  } finally { f.close(); }
+});

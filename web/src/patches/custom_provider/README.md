@@ -64,7 +64,8 @@ const result = await AgyCustomProvider.chat([
   timeoutMs: 180000,
   onToken: function (token, accumulatedText) { /* update caller UI */ }
 });
-// result: { content, model, providerId, usage, finishReason }
+// result: { content, reasoning, model, providerId, usage, finishReason,
+//           latencyMs, durationMs, tokensPerSecond }
 // controller.abort() cancels fetch and the reader. Requests are never retried.
 ```
 
@@ -80,6 +81,87 @@ The library-level `chat()` does not write conversation history. The drawer
 does: up to 30 conversations and 200 messages per conversation in
 `agy_custom_provider_history_v1`. Incomplete/stopped assistant responses remain
 visible but are not resent. Profiles use exactly `agy_custom_providers_v1`.
+
+## Pro provider / model configuration (v2 API)
+
+- Existing v1 profiles, selected model IDs, cached string model lists and
+  histories are migrated on read; the storage keys and version-1 import shape
+  remain compatible. Models are now objects, not strings. Model discovery
+  **merges** IDs into the catalog without replacing existing model settings.
+- Each model has `modelId`, `displayName`, `contextWindow`, `maxOutputTokens`,
+  `reasoningEffort` (`none`, `low`, `medium`, `high`, `xhigh`), `thinkingBudget`,
+  `temperature`, `topP`, `frequencyPenalty`, `presencePenalty`, `extraBody`, and
+  boolean `capabilities.streaming/thinking/vision/tools`. Blank sampling values
+  omit that parameter. Context windows are declared metadata, not token counting
+  or automatic conversation truncation. Unknown limits are left blank.
+- The chat header selects provider, catalog model, reasoning effort and
+  Build/Plan/Debug/Review/Custom instruction presets. Every mode prompt is
+  editable and persisted independently; the provider system prompt is appended.
+  These modes do **not** add filesystem, shell or autonomous tool execution.
+- OpenAI-compatible requests map effort to `reasoning_effort`. Anthropic manual
+  thinking maps effort to a budget (low 1024 / medium 4096 / high 8192 / xhigh
+  16384, capped below max output); an explicit budget must be at least 1024 and
+  below max output. Sampling controls are omitted while thinking. For a model
+  that only supports adaptive thinking, explicitly use an `extraBody` override:
+  `{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}`.
+  No model-specific adaptive mode or unsupported effort level is guessed.
+- Off/none omits mapped reasoning fields: it keeps provider defaults rather
+  than promising that a reasoning-only model stops thinking. The Thinking
+  capability toggle gates automatic mapping; explicit extraBody overrides still
+  apply. Vendor/model support remains necessary.
+- `extraBody` is JSON-validated and deep-merged last (arrays replace). For
+  example, `{"provider":{"order":["provider-name"]}}` for routing, or
+  `{"options":{"num_ctx":128000}}` for a server accepting Ollama options.
+  Prototype keys and overriding `model/messages/system/stream` are rejected.
+  Use matching chat options for those reserved fields. Official OpenAI reasoning
+  model IDs use `max_completion_tokens`; other endpoints can opt in through
+  extraBody. Streaming requests ask for usage via `stream_options.include_usage`;
+  a server that rejects it can override that object in extraBody.
+- Provider-supplied `reasoning_content`, `reasoning`, `reasoning_text`,
+  OpenRouter reasoning details, Anthropic thinking blocks/deltas and OpenAI
+  summary SSE events are rendered as a safe, collapsible text block. The client
+  does not invent or expose hidden thinking that the API does not return.
+- Usage tails (including usage-only SSE events) are retained with each reply.
+  Prompt/completion counts use the API's counters. `tok/s` is completion tokens
+  divided by total request duration; latency is time to first content/reasoning
+  token. Missing counts are not estimated. These metrics and visible reasoning
+  survive history reload. Tool-use responses fail explicitly: tools/vision
+  capability flags are catalog metadata, not a tool runner or image composer.
+
+New public helpers: `setActiveModel(providerId, modelId)`,
+`setReasoningEffort(providerId, effort)`, `getAgentModes()`, `getAgentMode()`,
+`setAgentMode(id)`, `saveAgentPrompt(id, text)`, `importOpenCode(jsonText)` and
+`exportOpenCode(includeSecrets = false)`. `chat()` additionally accepts `topP`,
+`frequencyPenalty`, `presencePenalty`, `reasoningEffort`, `thinkingBudget`,
+`maxOutputTokens`, `extraBody`, `agentMode`, `onReasoning(delta, accumulated)` and
+`onUsage(usage)`. Library calls do not prepend a mode unless `agentMode` is set.
+
+### OpenCode interoperability
+
+The explicit **Import from opencode.json** button (and automatic JSON import)
+accepts legacy `provider.<id>.options.baseURL/apiKey/models` and native
+`providers.<id>.settings/body/models` configurations. Model aliases (`modelID`),
+display names, context/output limits, sampling, reasoning/thinking controls and
+supported capability metadata are imported. Root default selection can be a
+`provider/model` string or `{providerID, model}`. Provider-level generation
+defaults apply before per-model settings. Export emits the native
+`providers/settings/body` format; the app's own JSON is the lossless backup for
+all drawer-specific fields and presets.
+
+The import is a supported **text API subset**, not an OpenCode runtime:
+OpenAI-compatible/OpenRouter/DeepSeek and Anthropic transports are supported;
+Responses-only, Google-native, Bedrock, OAuth/plugin runtimes are not. JSONC
+comments must be removed. Environment/file references are not resolved or sent
+as credentials; re-enter the key locally. Agents, permissions, plugins,
+variants, per-model transports/headers and other runtime settings are not
+imported. No scripts or packages from a config are executed or installed.
+Custom extraBody may itself contain secrets; review it before sharing even a
+default key-redacted export. API keys and custom headers are still opt-in.
+
+Reference shapes verified against the official OpenCode `/docs/providers` and
+`/docs/models` guides, including native package, modelID, settings/body and
+capabilities layouts. Manual/adaptive thinking constraints were checked in the
+official Claude extended-thinking guide. No live paid API call was made.
 
 ## Safety and compatibility
 
@@ -127,7 +209,7 @@ bash web/tests/selftest.sh
 ```
 
 Implementation verification: all eight JS/CJS files passed syntax checks;
-16 client/storage plus 5 DOM integration regressions passed (21 total).
+30 client/storage plus 8 DOM integration regressions passed (38 total).
 The existing web build selftest also passed on a disposable copy. A native
 Chromium smoke attempt could not launch because the environment's
 `libcairo.so.2` dependency was unavailable; no rendered-screen/device or live
