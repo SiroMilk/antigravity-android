@@ -17,7 +17,8 @@ var PRESETS = [
 var DEFAULTS = {
   enabled: false, preset: 'sakura_night', source: 'preset',
   opacity: 0.9, dim: 0.28, blur: 0, speed: 1,
-  glass: true, floatingButton: true, buttonPosition: null, media: null
+  glass: true, showFab: false, floatingButton: false, buttonPosition: null, media: null,
+  openAnimEnabled: false, openAnimSource: 'none', openAnimUrl: '', openAnimDurationMs: 3800
 };
 
 function isPreset(id) {
@@ -31,9 +32,18 @@ function copySettings(value) { return JSON.parse(JSON.stringify(value)); }
 function sanitizeSettings(input) {
   var s = input && typeof input === 'object' ? input : {};
   var result = copySettings(DEFAULTS);
-  ['enabled', 'glass', 'floatingButton'].forEach(function (key) {
+  ['enabled', 'glass', 'openAnimEnabled'].forEach(function (key) {
     if (typeof s[key] === 'boolean') result[key] = s[key];
   });
+  // Keep the original public option as an alias for existing integrations.
+  result.showFab = typeof s.showFab === 'boolean' ? s.showFab : (typeof s.floatingButton === 'boolean' ? s.floatingButton : false);
+  result.floatingButton = result.showFab;
+  result.openAnimDurationMs = numberOption(s.openAnimDurationMs, 3800, 1500, 8000);
+  if (s.openAnimSource === 'file' || s.openAnimSource === 'url') result.openAnimSource = s.openAnimSource;
+  if (typeof s.openAnimUrl === 'string' && s.openAnimUrl.trim()) {
+    try { result.openAnimUrl = validateMediaUrl(s.openAnimUrl); } catch (e) { /* Do not persist unsafe URLs. */ }
+  }
+  if (result.openAnimSource === 'url' && !result.openAnimUrl) result.openAnimSource = 'none';
   if (isPreset(s.preset)) result.preset = s.preset;
   result.opacity = numberOption(s.opacity, result.opacity, 0.1, 1);
   result.dim = numberOption(s.dim, result.dim, 0, 0.85);
@@ -81,7 +91,8 @@ var state = {
   saveTimer: 0, resizeTimer: 0, disposers: [],
   panel: null, panelOpen: false, fab: null, returnFocus: null,
   appRoot: null, rootWasInert: false, status: '', statusError: false,
-  playbackBlocked: false, db: null, dbPromise: null, suppressClick: false
+  playbackBlocked: false, db: null, dbPromise: null, suppressClick: false,
+  openAnimation: null, openAnimSelection: 0
 };
 
 function listen(target, type, handler, options) {

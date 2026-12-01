@@ -1,10 +1,11 @@
 # Custom Provider handoff
 
 Standalone patch for Antigravity Android's WebUI. It has no core namespace,
-CSRF, native bridge, framework or npm runtime dependency. Requests use absolute
-provider URLs through `window.fetch`; the existing core rewrite leaves these
-URLs alone. This drawer is a **separate direct chat**, not an override for the
-built-in agent's transport or model menu.
+CSRF, framework or npm runtime dependency. Requests prefer `window.AgyNativeHttp`
+when the Android host provides it, otherwise use absolute provider URLs through
+`window.fetch`. Custom models appear in the native **Model** menu above **View
+Usage**; selecting one opens a **separate direct chat**, not an override for the
+built-in agent's transport or execution tools.
 
 ## Integration (Master-owned; not changed by this patch)
 
@@ -31,7 +32,7 @@ Optional settings, assigned before loading the generated patch:
 
 ```js
 window.__AG_CUSTOM_PROVIDER_OPTIONS__ = {
-  launcher: false, // omit to show the floating Custom AI button
+  launcher: true, // opt-in: the floating Custom AI button is hidden by default
   cssUrl: './custom_provider.css' // omit for automatic asset-root resolution
 };
 ```
@@ -66,7 +67,7 @@ const result = await AgyCustomProvider.chat([
 });
 // result: { content, reasoning, model, providerId, usage, finishReason,
 //           latencyMs, durationMs, tokensPerSecond }
-// controller.abort() cancels fetch and the reader. Requests are never retried.
+// controller.abort() cancels native HTTP/fetch and the reader. Requests are never retried.
 ```
 
 Additional integration helpers: `getTemplates()`, `saveProvider(profile)`,
@@ -173,10 +174,12 @@ official Claude extended-thinking guide. No live paid API call was made.
   The UI requires confirmation for sensitive export and replacement import.
 - Only absolute HTTP(S) Base URLs are accepted; credentials, query strings
   and fragments in Base URLs are rejected. Profile Custom starts with no URL.
-- Requests omit cookies/core CSRF, disallow redirects, set no-referrer and have
-  abortable deadlines. Direct requests still require working provider CORS,
-  TLS, Android network permissions, and (for HTTP) mixed-content policy. No
-  proxy or bypass is silently installed. Anthropic browser opt-in is set.
+- Browser requests omit cookies/core CSRF, disallow redirects, set no-referrer
+  and have abortable deadlines. On Android, an available `AgyNativeHttp` bridge
+  handles chat, model discovery and connection tests outside browser CORS and
+  mixed-content enforcement. TLS and native Android network policy still apply.
+  Browser fallback still requires provider CORS/mixed-content permission.
+  A native error is never retried via fetch. Anthropic browser opt-in is set.
 - Test uses **GET /models**, not a potentially billed generation. A successful
   models response does not prove model-specific completion permissions.
   Providers without `/models` can still be used with a manual model ID.
@@ -208,8 +211,8 @@ AGY_TEST_JSDOM=/path/to/node_modules/jsdom \
 bash web/tests/selftest.sh
 ```
 
-Implementation verification: all eight JS/CJS files passed syntax checks;
-30 client/storage plus 8 DOM integration regressions passed (38 total).
+Implementation verification: all JS/CJS fragments passed syntax checks;
+35 client/storage/native-transport plus 14 DOM integration regressions passed.
 The existing web build selftest also passed on a disposable copy. A native
 Chromium smoke attempt could not launch because the environment's
 `libcairo.so.2` dependency was unavailable; no rendered-screen/device or live

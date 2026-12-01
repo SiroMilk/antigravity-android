@@ -13,7 +13,7 @@ function fixture(fetchImpl, initial) {
       getItem: key => disk.get(key) || null,
       setItem: (key, value) => disk.set(key, value)
     }, fetch: fetchImpl || (async () => { throw new Error('Unexpected network access'); }),
-    crypto: require('node:crypto').webcrypto, AbortController, TextDecoder, Headers,
+    crypto: require('node:crypto').webcrypto, AbortController, TextDecoder, Headers, Response, ReadableStream, atob,
     URL, setTimeout, clearTimeout, performance, console
   };
   const context = vm.createContext({ window, console, URL, Headers, AbortController,
@@ -406,4 +406,166 @@ test('official OpenAI reasoning models use max_completion_tokens but an explicit
   await client.chat([{ role: 'user', content: 'Hi' }], { stream: false, extraBody: { max_tokens: 42 } });
   assert.equal(sent.max_tokens, 42);
   assert.equal(sent.max_completion_tokens, undefined);
+});
+
+function nativeBridge(f, respond) {
+  const requests = [], aborted = [];
+  const token = 'native-http-test-capability';
+  f.window.__AG_NATIVE_BRIDGE_TOKEN__ = token;
+  f.window.AgyNativeHttp = {
+    startRequest(actualToken, id, json) {
+      assert.equal(actualToken, token, 'Native requests require the top-level capability token');
+      const request = JSON.parse(json);
+      requests.push({ id, ...request });
+      if (respond) respond(id, request, (type, payload) => f.window.__agyNativeHttpEvent(id, type, payload));
+    },
+    abortRequest(actualToken, id) {
+      assert.equal(actualToken, token, 'Native cancellation requires the top-level capability token');
+      aborted.push(id);
+    }
+  };
+  return { requests, aborted };
+}
+
+test('native bridge without a capability token falls back to fetch without calling native methods', async () => {
+  for (const token of [undefined, '']) {
+    let fetches = 0, nativeCalls = 0;
+    const f = fixture(async () => {
+      fetches++;
+      return Response.json({ data: [{ id: 'fetch-model' }] });
+    });
+    f.window.__AG_NATIVE_BRIDGE_TOKEN__ = token;
+    f.window.AgyNativeHttp = {
+      startRequest() { nativeCalls++; throw new Error('Unauthorized native request'); },
+      abortRequest() { nativeCalls++; }
+    };
+    assert.equal(Array.from(await f.client.fetchModels(profile(f.store))).join(','), 'fetch-model');
+    assert.equal(fetches, 1);
+    assert.equal(nativeCalls, 0);
+  }
+});
+
+test('a capability token without a callable native startRequest still uses fetch', async () => {
+  for (const bridge of [undefined, {}, { startRequest: true }]) {
+    let fetches = 0;
+    const f = fixture(async () => {
+      fetches++;
+      return Response.json({ data: ['fetch-model'] });
+    });
+    f.window.__AG_NATIVE_BRIDGE_TOKEN__ = 'native-http-test-capability';
+    f.window.AgyNativeHttp = bridge;
+    assert.equal(Array.from(await f.client.fetchModels(profile(f.store))).join(','), 'fetch-model');
+    assert.equal(fetches, 1);
+  }
+});
+
+test('native bridge handles discovery, connection tests and JSON chat without fetch or CORS', async () => {
+  const f = fixture();
+  const native = nativeBridge(f, (_id, request, event) => {
+    event('open', { status: 200, statusText: 'OK', headers: { 'content-type': 'application/json' } });
+    const text = request.method === 'GET' ? '{"data":[{"id":"native-model"}]}' : '{"choices":[{"message":{"content":"Chào bạn 🌸"}}]}';
+    event('chunk', Buffer.from(text).toString('base64'));
+    event('end', null);
+  });
+  f.window.fetch = undefined; // The bridge is independent of browser fetch availability.
+  const p = f.store.save({ ...profile(f.store), baseUrl: 'http://127.0.0.1:11434/v1', customHeaders: { 'X-Provider': 'native' } });
+  assert.equal(Array.from(await f.client.fetchModels(p)).join(','), 'native-model');
+  assert.equal((await f.client.testConnection(p)).ok, true);
+  assert.equal((await f.client.chat([{ role: 'user', content: 'Hi' }], { stream: false })).content, 'Chào bạn 🌸');
+  assert.equal(native.requests.length, 3);
+  assert.equal(native.requests[0].url, 'http://127.0.0.1:11434/v1/models');
+  assert.equal(native.requests[0].headers.authorization, 'Bearer test-secret-12345');
+  assert.equal(native.requests[0].headers['x-provider'], 'native');
+  assert.equal(native.requests[0].timeoutMs, 20000);
+  assert.equal(native.requests[2].method, 'POST');
+  assert.equal(JSON.parse(native.requests[2].body).model, 'test-model');
+  assert.equal(native.requests[2].timeoutMs, 180000);
+  assert.equal(new Set(native.requests.map(r => r.id)).size, 3);
+});
+
+test('native SSE decodes byte-split UTF-8 incrementally before the request ends', async () => {
+  const f = fixture();
+  let emit;
+  const native = nativeBridge(f, (_id, _request, event) => {
+    emit = event;
+    event('open', { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  f.store.save(profile(f.store));
+  const tokens = [];
+  const pending = f.client.chat([{ role: 'user', content: 'Hi' }], { onToken: text => tokens.push(text) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof emit, 'function', 'Native transport must be selected');
+  for (const byte of Buffer.from('data: {"choices":[{"delta":{"content":"Tiếng Việt 🌸"}}]}\r\n\r\n')) {
+    emit('chunk', Buffer.from([byte]).toString('base64'));
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tokens.join(''), 'Tiếng Việt 🌸');
+  emit('chunk', Buffer.from('data: [DONE]\n\n').toString('base64'));
+  assert.equal((await pending).content, 'Tiếng Việt 🌸');
+  assert.equal(native.aborted.length, 1, 'Terminal SSE markers release the still-open native request');
+});
+
+test('native errors redact secrets, expose HTTP status and do not retry via fetch', async () => {
+  const f = fixture();
+  const p = f.store.save(profile(f.store));
+  nativeBridge(f, (_id, _request, event) => {
+    event('open', { status: 401, headers: { 'content-type': 'application/json' } });
+    event('chunk', Buffer.from('{"error":{"message":"Bad test-secret-12345"}}').toString('base64'));
+    event('end', null);
+  });
+  const result = await f.client.testConnection(p);
+  assert.equal(result.status, 401);
+  assert.doesNotMatch(result.error, /test-secret/);
+  nativeBridge(f, (_id, _request, event) => event('error', 'TLS failed test-secret-12345'));
+  await assert.rejects(f.client.fetchModels(p), error => /TLS failed/.test(error.message) && !error.message.includes('test-secret'));
+  nativeBridge(f, (_id, _request, event) => {
+    event('open', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    queueMicrotask(() => event('error', 'Connection interrupted'));
+  });
+  await assert.rejects(f.client.chat([{ role: 'user', content: 'Hi' }]), /interrupted/);
+});
+
+test('native cancellation before open, during body reading and deadlines release pending requests', async () => {
+  const f = fixture();
+  const p = f.store.save(profile(f.store));
+  const native = nativeBridge(f);
+  const before = new AbortController(); before.abort();
+  await assert.rejects(f.client.fetchModels(p, { signal: before.signal }), /abort|cancel/i);
+  assert.equal(native.requests.length, 0);
+  const controller = new AbortController();
+  const pending = f.client.fetchModels(p, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, error => error.name === 'AbortError');
+  assert.equal(native.aborted.length, 1);
+  await assert.rejects(f.client.fetchModels(p, { timeoutMs: 10 }), /timed out/i);
+  assert.equal(native.aborted.length, 2);
+  const bodyAbort = new AbortController();
+  const body = f.client.fetchModels(p, { signal: bodyAbort.signal });
+  const id = native.requests[native.requests.length - 1].id;
+  f.window.__agyNativeHttpEvent(id, 'open', { status: 200, headers: { 'content-type': 'application/json' } });
+  await new Promise(resolve => setImmediate(resolve));
+  bodyAbort.abort();
+  await assert.rejects(body, error => error.name === 'AbortError');
+  assert.equal(native.aborted.length, 3);
+  assert.doesNotThrow(() => f.window.__agyNativeHttpEvent(id, 'chunk', 'invalid late event'));
+});
+
+test('native simultaneous requests route their chunks by request ID and malformed chunks fail closed', async () => {
+  const f = fixture();
+  const p = f.store.save(profile(f.store));
+  const native = nativeBridge(f);
+  const first = f.client.fetchModels(p), second = f.client.fetchModels(p);
+  const ids = native.requests.map(r => r.id);
+  assert.equal(ids.length, 2);
+  for (const [id, model] of [[ids[1], 'second'], [ids[0], 'first']]) {
+    f.window.__agyNativeHttpEvent(id, 'open', { status: 200, headers: { 'content-type': 'application/json' } });
+    f.window.__agyNativeHttpEvent(id, 'chunk', Buffer.from(JSON.stringify({ data: [model] })).toString('base64'));
+    f.window.__agyNativeHttpEvent(id, 'end', null);
+  }
+  assert.equal(Array.from(await first).join(','), 'first');
+  assert.equal(Array.from(await second).join(','), 'second');
+  nativeBridge(f, (_id, _request, event) => {
+    event('open', { status: 200, headers: {} }); event('chunk', '!!not base64!!');
+  });
+  await assert.rejects(f.client.fetchModels(p));
 });

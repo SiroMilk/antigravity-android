@@ -10,7 +10,7 @@ import android.widget.FrameLayout;
 import com.agy.theme.ThemeManager;
 
 /**
- * Owns the 3-dot splash WebView: shows the loading animation, transient
+ * Owns the Suzume splash WebView: shows the loading animation, transient
  * restart status, and fail-closed errors; dismisses it when the UI paints.
  */
 public final class SplashController {
@@ -28,6 +28,8 @@ public final class SplashController {
     private boolean dismissed = false;
     private boolean fatalShown = false;
     private int mode = MODE_LOADING;
+    private int dismissGeneration = 0;
+    private Runnable pendingDismiss;
 
     public SplashController(Context context, ThemeManager theme, FrameLayout root) {
         this.context = context;
@@ -59,14 +61,16 @@ public final class SplashController {
 
     /** First render of the loading splash (before any show* call). */
     public void loadInitial() {
+        setVisible();
         mode = MODE_LOADING;
         SplashLoadingHtml.load(view, foreground(), background());
     }
 
     /** Show the animated loading splash again (startup or post-restart ready). */
     public void showLoading() {
+        final boolean reload = dismissed || mode != MODE_LOADING;
         setVisible();
-        if (mode != MODE_LOADING) {
+        if (reload) {
             mode = MODE_LOADING;
             SplashLoadingHtml.load(view, foreground(), background());
         }
@@ -77,8 +81,9 @@ public final class SplashController {
         if (fatalShown) {
             return;
         }
+        final boolean reload = dismissed || mode != MODE_TRANSIENT;
         setVisible();
-        if (mode != MODE_TRANSIENT) {
+        if (reload) {
             mode = MODE_TRANSIENT;
             SplashOverlayHtml.show(view, "Restarting Antigravity", message,
                     foreground(), background(), false);
@@ -104,7 +109,13 @@ public final class SplashController {
     }
 
     public void setVisible() {
+        dismissGeneration++;
         dismissed = false;
+        if (pendingDismiss != null) {
+            view.removeCallbacks(pendingDismiss);
+            pendingDismiss = null;
+        }
+        view.animate().cancel();
         view.setAlpha(1f);
         if (view.getVisibility() != View.VISIBLE) {
             view.setVisibility(View.VISIBLE);
@@ -120,21 +131,48 @@ public final class SplashController {
             return;
         }
         dismissed = true;
-        view.animate()
-                .alpha(0f)
-                .setDuration(280)
-                .withEndAction(new Runnable() {
-                    @Override
-                    public void run() {
-                        view.setVisibility(View.GONE);
-                        try {
-                            view.stopLoading();
-                            view.loadUrl("about:blank");
-                        } catch (Exception ignored) {
-                        }
-                    }
-                })
-                .start();
+        final int generation = ++dismissGeneration;
+        final boolean openDoor = mode == MODE_LOADING;
+        if (openDoor) {
+            try {
+                view.evaluateJavascript("window.__suzumeOpenDoor && window.__suzumeOpenDoor();", null);
+            } catch (RuntimeException ignored) {
+                // A renderer that is going away must not leave the splash stuck.
+            }
+        }
+        pendingDismiss = new Runnable() {
+            @Override
+            public void run() {
+                if (!dismissed || generation != dismissGeneration) {
+                    return;
+                }
+                pendingDismiss = null;
+                view.animate()
+                        .alpha(0f)
+                        .setDuration(openDoor ? 160 : 240)
+                        .withEndAction(new Runnable() {
+                            @Override
+                            public void run() {
+                                // A retry/error may have replaced this scene during its exit.
+                                if (!dismissed || generation != dismissGeneration) {
+                                    return;
+                                }
+                                view.setVisibility(View.GONE);
+                                try {
+                                    view.stopLoading();
+                                    view.loadUrl("about:blank");
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        })
+                        .start();
+            }
+        };
+        if (openDoor) {
+            view.postDelayed(pendingDismiss, 620);
+        } else {
+            pendingDismiss.run();
+        }
     }
 
     /** Re-render the splash after a theme/configuration change. */

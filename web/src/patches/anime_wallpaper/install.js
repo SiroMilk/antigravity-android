@@ -1,4 +1,86 @@
 /** Mounting, adaptive-resolution RAF scheduler and lifecycle management. */
+function cancelOpenAnimation() {
+  if (state.openAnimation) state.openAnimation.dispose();
+}
+function playOpenAnimation() {
+  cancelOpenAnimation();
+  if (state.destroyed || !doc.body || doc.hidden || state.suspended || settings.openAnimSource === 'none') return Promise.resolve(false);
+  var source = settings.openAnimSource, url = settings.openAnimUrl;
+  return new Promise(function (resolve) {
+    var overlay, video, skip, objectUrl, timer, fadeTimer, closed = false, fading = false;
+    var returnFocus = doc.activeElement;
+    var record = { dispose: dispose };
+    state.openAnimation = record;
+    function dispose() {
+      if (closed) return;
+      closed = true;
+      window.clearTimeout(timer); window.clearTimeout(fadeTimer);
+      if (video) {
+        video.removeEventListener('ended', dismiss); video.removeEventListener('error', failed);
+        try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) { /* Still remove the overlay if a decoder has gone away. */ }
+      }
+      if (overlay) {
+        overlay.removeEventListener('keydown', keydown); skip.removeEventListener('click', dismiss);
+        var restoreFocus = doc.activeElement === skip;
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        if (restoreFocus && returnFocus && returnFocus.isConnected && !returnFocus.hidden) {
+          try { returnFocus.focus({ preventScroll: true }); } catch (e) { /* The host may have replaced the focused control. */ }
+        }
+      }
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (state.openAnimation === record) state.openAnimation = null;
+      resolve(false);
+    }
+    function dismiss() {
+      if (closed || fading) return;
+      if (!overlay) { dispose(); return; }
+      fading = true; window.clearTimeout(timer);
+      // Release input immediately, then remove independently of transitionend.
+      overlay.style.pointerEvents = 'none'; overlay.style.opacity = '0';
+      fadeTimer = window.setTimeout(dispose, 380);
+    }
+    function failed() {
+      if (closed || fading) return;
+      setStatus('Opening video could not play. Check the file or direct video URL.', true);
+      dismiss();
+    }
+    function keydown(event) {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss(); }
+      else if (event.key === 'Tab') { event.preventDefault(); skip.focus(); }
+    }
+    // Bound even IndexedDB preparation, a stalled decoder, or a pending play().
+    // Never wait for metadata, network, transitionend, or the play promise to exit.
+    timer = window.setTimeout(dismiss, settings.openAnimDurationMs);
+    var media = source === 'file' ? readOpenAnimationFile() : Promise.resolve(null);
+    media.then(function (blob) {
+      if (closed || fading || state.destroyed) return;
+      if (source === 'file') { objectUrl = URL.createObjectURL(blob); url = objectUrl; }
+      else url = validateMediaUrl(url);
+      overlay = doc.createElement('div'); overlay.id = 'agy-anime-open-animation';
+      overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-label', 'Opening video');
+      // Critical geometry/fade remain safe even if the stylesheet fails to load.
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483645;opacity:1;transition:opacity 380ms ease;';
+      video = doc.createElement('video'); video.className = 'agy-anime-open-video';
+      video.autoplay = true; video.muted = true; video.defaultMuted = true; video.playsInline = true;
+      video.preload = 'auto'; video.disablePictureInPicture = true;
+      ['autoplay', 'muted', 'playsinline', 'disableRemotePlayback'].forEach(function (name) { video.setAttribute(name, ''); });
+      video.setAttribute('aria-hidden', 'true'); video.setAttribute('referrerpolicy', 'no-referrer');
+      video.style.cssText = 'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none;';
+      skip = doc.createElement('button'); skip.type = 'button'; skip.className = 'agy-anime-open-skip'; skip.textContent = 'Skip';
+      skip.setAttribute('aria-label', 'Skip opening video');
+      video.addEventListener('ended', dismiss); video.addEventListener('error', failed);
+      skip.addEventListener('click', dismiss); overlay.addEventListener('keydown', keydown);
+      overlay.appendChild(video); overlay.appendChild(skip); doc.body.appendChild(overlay);
+      skip.focus({ preventScroll: true }); video.src = url;
+      try {
+        var playing = video.play();
+        if (playing && typeof playing.catch === 'function') playing.catch(failed);
+      } catch (error) { failed(); }
+      resolve(true);
+    }).catch(failed);
+  });
+}
+
 function stopFrames() {
   if (state.raf) window.cancelAnimationFrame(state.raf);
   state.raf = 0; state.lastFrame = 0; state.nextFrame = 0;
@@ -169,10 +251,15 @@ function setEnabled(enabled) {
 function setOptions(options) {
   if (!options || typeof options !== 'object' || state.destroyed) return copySettings(settings);
   var next = copySettings(settings);
-  ['opacity', 'dim', 'blur', 'speed', 'glass', 'floatingButton', 'buttonPosition'].forEach(function (key) {
+  ['opacity', 'dim', 'blur', 'speed', 'glass', 'showFab', 'buttonPosition', 'openAnimEnabled', 'openAnimSource', 'openAnimUrl', 'openAnimDurationMs'].forEach(function (key) {
     if (Object.prototype.hasOwnProperty.call(options, key)) next[key] = options[key];
   });
-  settings = sanitizeSettings(next);
+  if (!Object.prototype.hasOwnProperty.call(options, 'showFab') && typeof options.floatingButton === 'boolean') next.showFab = options.floatingButton;
+  next = sanitizeSettings(next);
+  if (next.openAnimSource !== settings.openAnimSource || next.openAnimUrl !== settings.openAnimUrl || (!next.openAnimEnabled && settings.openAnimEnabled)) {
+    cancelOpenAnimation(); state.openAnimSelection++;
+  }
+  settings = next;
   applySettings(); announceChange(false); return copySettings(settings);
 }
 function resumeWallpaper() {
@@ -209,10 +296,12 @@ function install() {
   observeWallpaperDom();
   listen(doc, 'visibilitychange', function () {
     if (doc.hidden) {
+      cancelOpenAnimation();
       persistSettings(true); window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0; syncMotion();
     } else { state.suspended = false; resumeWallpaper(); }
   });
   listen(window, 'pagehide', function () {
+    cancelOpenAnimation();
     state.suspended = true; persistSettings(true);
     window.clearTimeout(state.mediaRetryTimer); state.mediaRetryTimer = 0; syncMotion();
   });
@@ -244,16 +333,19 @@ function install() {
     if (event.key !== STORAGE_KEY && event.key !== null) return;
     var next = readSettings(settings);
     if (JSON.stringify(next) === JSON.stringify(settings)) return;
-    cancelPendingMedia(); resetMediaRecovery();
+    cancelPendingMedia(); resetMediaRecovery(); cancelOpenAnimation(); state.openAnimSelection++;
     settings = next; applySettings();
   });
   applySettings();
   if (state.wantPanel) { state.wantPanel = false; openPanel(); }
+  function playOnLoad() { if (settings.openAnimEnabled && !state.destroyed) playOpenAnimation(); }
+  if (doc.readyState === 'complete') playOnLoad();
+  else listen(window, 'load', playOnLoad, { once: true });
 }
 function destroy() {
   if (state.destroyed) return;
   if (state.saveTimer) persistSettings(true);
-  closePanel(); cancelPendingMedia(); stopFrames(); releaseActiveMedia(); releaseScene();
+  closePanel(); cancelPendingMedia(); cancelOpenAnimation(); stopFrames(); releaseActiveMedia(); releaseScene();
   state.destroyed = true; state.installed = false;
   window.clearTimeout(state.resizeTimer);
   state.disposers.splice(0).forEach(function (dispose) { dispose(); });

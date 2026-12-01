@@ -241,6 +241,7 @@ public class MainActivity extends Activity
             rootLayout.removeAllViews();
         }
         if (webViewHost != null) {
+            webViewHost.shutdown();
             WebView wv = webViewHost.getWebView();
             if (wv != null) {
                 try {

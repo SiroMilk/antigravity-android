@@ -1,5 +1,71 @@
 /** Direct provider HTTP client; deliberately does not use core/CSRF helpers. */
 var cpClient = (function () {
+  var nativeRequests = Object.create(null), nativeEventsInstalled = false;
+  function nativeFetch(bridge, url, init, timeoutMs) {
+    // A single dispatcher multiplexes concurrent requests. Late events after
+    // cancellation/completion are ignored; never retry a native POST via fetch.
+    if (!nativeEventsInstalled) {
+      var previous = cpGlobal.__agyNativeHttpEvent;
+      cpGlobal.__agyNativeHttpEvent = function (id, type, payload) {
+        if (Object.prototype.hasOwnProperty.call(nativeRequests, id)) nativeRequests[id](type, payload);
+        else if (typeof previous === 'function') previous(id, type, payload);
+      };
+      nativeEventsInstalled = true;
+    }
+    return new Promise(function (resolve, reject) {
+      var id = cpId('cp-http'), opened = false, finished = false, streamController;
+      function detach() {
+        finished = true;
+        delete nativeRequests[id];
+        init.signal.removeEventListener('abort', onAbort);
+      }
+      function abortNative() {
+        try { if (typeof bridge.abortRequest === 'function') bridge.abortRequest(cpGlobal.__AG_NATIVE_BRIDGE_TOKEN__ || '', id); } catch (_) { /* Local cleanup still runs. */ }
+      }
+      function fail(error) {
+        if (finished) return;
+        detach();
+        if (streamController) streamController.error(error);
+        reject(error);
+        abortNative();
+      }
+      function onAbort() {
+        var error = new Error('Request cancelled (aborted).'); error.name = 'AbortError'; fail(error);
+      }
+      var stream = new cpGlobal.ReadableStream({
+        start: function (controller) { streamController = controller; },
+        cancel: function () { if (!finished) { detach(); abortNative(); } }
+      });
+      nativeRequests[id] = function (type, payload) {
+        if (finished) return;
+        try {
+          if (type === 'error') { fail(new Error(String(payload || 'Native HTTP request failed.'))); return; }
+          if (type === 'open') {
+            if (opened) throw new Error('Native HTTP response opened twice.');
+            var response = new cpGlobal.Response(stream, { status: payload.status, statusText: payload.statusText || '', headers: payload.headers || {} });
+            opened = true; resolve(response);
+          } else if (type === 'chunk') {
+            if (!opened) throw new Error('Native HTTP body arrived before response headers.');
+            // Preserve raw UTF-8 bytes across native chunks. streamResponse's
+            // streaming TextDecoder (and Response.text/json) handles split codepoints.
+            var binary = cpGlobal.atob(payload), bytes = new Uint8Array(binary.length);
+            for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            streamController.enqueue(bytes);
+          } else if (type === 'end') {
+            if (!opened) throw new Error('Native HTTP request ended before response headers.');
+            detach(); streamController.close();
+          }
+        } catch (error) { fail(error); }
+      };
+      init.signal.addEventListener('abort', onAbort, { once: true });
+      if (init.signal.aborted) { onAbort(); return; }
+      try {
+        var requestHeaders = Object.create(null);
+        init.headers.forEach(function (value, key) { requestHeaders[key] = value; });
+        bridge.startRequest(cpGlobal.__AG_NATIVE_BRIDGE_TOKEN__ || '', id, JSON.stringify({ url: url, method: init.method, headers: requestHeaders, body: init.body || null, timeoutMs: timeoutMs }));
+      } catch (error) { fail(error); }
+    });
+  }
   function safeError(profile, text) {
     var out = String(text || 'Provider request failed.');
     var secrets = [profile.apiKey];
@@ -20,7 +86,9 @@ var cpClient = (function () {
   }
   function begin(profile, path, body, opts) {
     opts = opts || {};
-    if (typeof cpGlobal.fetch !== 'function') throw new Error('This WebView does not support fetch.');
+    var bridge = cpGlobal.AgyNativeHttp;
+    var useNative = !!bridge && typeof bridge.startRequest === 'function' && !!cpGlobal.__AG_NATIVE_BRIDGE_TOKEN__;
+    if (!useNative && typeof cpGlobal.fetch !== 'function') throw new Error('This WebView does not support fetch.');
     var controller = new AbortController();
     var timedOut = false;
     var timeoutMs = cpNumber(opts.timeoutMs, body ? 180000 : 20000, 1, 1800000, true, 'Timeout');
@@ -36,11 +104,12 @@ var cpClient = (function () {
     }
     async function request() {
       if (controller.signal.aborted) throw new Error('Request cancelled (aborted).');
-      var response = await cpGlobal.fetch(profile.baseUrl + path, {
+      var init = {
         method: body ? 'POST' : 'GET', headers: headers(profile, !!body),
         body: body ? JSON.stringify(body) : undefined, signal: controller.signal,
         credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer'
-      });
+      };
+      var response = await (useNative ? nativeFetch(bridge, profile.baseUrl + path, init, timeoutMs) : cpGlobal.fetch(profile.baseUrl + path, init));
       if (!response.ok) {
         var detail = '';
         try {
@@ -62,7 +131,7 @@ var cpClient = (function () {
           var aborted = new Error('Request cancelled (aborted).'); aborted.name = 'AbortError'; return aborted;
         }
         var text = err && err.message ? err.message : String(err);
-        if (/failed to fetch|networkerror|network request failed|load failed/i.test(text)) text += ' Check the URL, TLS certificate, CORS permissions and Android network access. HTTP endpoints may be blocked by mixed-content rules.';
+        if (/failed to fetch|networkerror|network request failed|load failed/i.test(text)) text += useNative ? ' Check the URL, TLS certificate and Android network access.' : ' Check the URL, TLS certificate, CORS permissions and Android network access. HTTP endpoints may be blocked by mixed-content rules.';
         var next = new Error(safeError(profile, text));
         if (err && err.status) next.status = err.status;
         return next;

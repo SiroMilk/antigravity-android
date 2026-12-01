@@ -19,8 +19,10 @@
         </trust-anchors>
     </domain-config>
 
-    <!-- Everything else: system trust anchors, no cleartext. -->
-    <base-config cleartextTrafficPermitted="false">
+    <!-- Custom providers may use user-configured HTTP endpoints (e.g. Ollama
+         on a LAN). Native HttpURLConnection honors this policy too; the
+         manifest flag alone does not override it. HTTPS keeps system trust. -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

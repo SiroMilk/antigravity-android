@@ -1,7 +1,7 @@
 /** Wibu Studio: a focus-managed, touch-friendly drawer; no external UI assets. */
 function positionFloatingButton() {
   if (!state.fab) return;
-  state.fab.hidden = !settings.floatingButton;
+  state.fab.hidden = !settings.showFab;
   var p = settings.buttonPosition;
   if (!p) return;
   var size = 46, margin = 12;
@@ -14,7 +14,7 @@ function positionFloatingButton() {
 function createFloatingButton() {
   var button = doc.createElement('button');
   button.id = 'agy-anime-fab'; button.type = 'button'; button.className = 'agy-anime-fab';
-  button.textContent = '✿'; button.title = 'Wibu Studio · drag to move';
+  button.textContent = '🌸'; button.title = 'Wibu Studio · drag to move';
   button.setAttribute('aria-label', 'Open Wibu Studio wallpaper settings');
   button.setAttribute('aria-haspopup', 'dialog'); button.setAttribute('aria-controls', 'agy-anime-panel');
   doc.body.appendChild(button); state.fab = button; positionFloatingButton();
@@ -71,9 +71,19 @@ function buildPanel() {
             '<div class="agy-anime-url-row"><label class="agy-anime-sr-only" for="agy-anime-kind">URL media type</label><select id="agy-anime-kind"><option value="auto">Detect type</option><option value="image">Image / GIF</option><option value="video">Video</option></select><button class="agy-anime-apply" type="submit">Use URL</button></div></form>' +
           '<div class="agy-anime-current"><span id="agy-anime-media-name"></span><button type="button" id="agy-anime-clear">Remove saved media</button></div>' +
         '</fieldset>' +
+        '<fieldset class="agy-anime-fieldset"><legend>Open Animation (Video)</legend>' +
+          '<label class="agy-anime-toggle"><span>Enable Open Animation<small>A muted opening video, once per launch. Skip it any time.</small></span><input id="agy-anime-open-enabled" type="checkbox" role="switch"></label>' +
+          '<button type="button" class="agy-anime-import" id="agy-anime-open-choose">＋ Choose opening video</button>' +
+          '<input id="agy-anime-open-file" type="file" accept=".mp4,.webm,video/mp4,video/webm" hidden>' +
+          '<p class="agy-anime-hint">MP4 or WebM · up to 100 MB. Saved separately from your wallpaper.</p>' +
+          '<form id="agy-anime-open-url-form"><label class="agy-anime-label" for="agy-anime-open-url">Or use a direct video URL</label>' +
+            '<input id="agy-anime-open-url" class="agy-anime-url" type="url" placeholder="https://…/opening.mp4" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4096" required>' +
+            '<div class="agy-anime-url-row"><button class="agy-anime-apply" type="submit">Use video URL</button><button type="button" class="agy-anime-apply" id="agy-anime-open-preview">Preview</button></div></form>' +
+          '<p id="agy-anime-open-source" class="agy-anime-hint"></p>' +
+        '</fieldset>' +
         '<fieldset class="agy-anime-fieldset" id="agy-anime-tuning"><legend>Make room for your code</legend></fieldset>' +
         '<label class="agy-anime-toggle"><span>Frosted chat panels<small>A subtle glass finish; code keeps its contrast.</small></span><input id="agy-anime-glass" type="checkbox" role="switch"></label>' +
-        '<label class="agy-anime-toggle"><span>Floating studio button<small>Drag it to move. The command API always works.</small></span><input id="agy-anime-floating" type="checkbox" role="switch"></label>' +
+        '<label class="agy-anime-toggle"><span>Show Floating Button (🌸)<small>Off for a clean workspace. Open Studio from the ⌘ Command Palette or the command API.</small></span><input id="agy-anime-floating" type="checkbox" role="switch"></label>' +
         '<p class="agy-anime-hint">Animation speed changes scenes and videos. GIFs keep their original timing. Motion pauses in the background and follows your system’s reduced-motion setting.</p>' +
         '<p id="agy-anime-status" class="agy-anime-status" role="status" aria-live="polite"></p>' +
         '<button type="button" id="agy-anime-play" class="agy-anime-import" hidden>Play muted video</button>' +
@@ -114,7 +124,8 @@ function buildPanel() {
   Array.prototype.forEach.call(panel.querySelectorAll('[data-action="close"]'), function (button) { listen(button, 'click', closePanel); });
   listen(panel.querySelector('#agy-anime-enabled'), 'change', function (e) { setEnabled(e.target.checked); });
   listen(panel.querySelector('#agy-anime-glass'), 'change', function (e) { setOptions({ glass: e.target.checked }); });
-  listen(panel.querySelector('#agy-anime-floating'), 'change', function (e) { setOptions({ floatingButton: e.target.checked }); });
+  listen(panel.querySelector('#agy-anime-floating'), 'change', function (e) { setOptions({ showFab: e.target.checked }); });
+  listen(panel.querySelector('#agy-anime-open-enabled'), 'change', function (e) { setOptions({ openAnimEnabled: e.target.checked }); });
   var fileInput = panel.querySelector('#agy-anime-file');
   listen(panel.querySelector('#agy-anime-choose'), 'click', function () { fileInput.click(); });
   function uiOperation(operation) {
@@ -132,6 +143,16 @@ function buildPanel() {
     uiOperation(setMediaUrl(panel.querySelector('#agy-anime-url').value, panel.querySelector('#agy-anime-kind').value));
   });
   listen(panel.querySelector('#agy-anime-clear'), 'click', function () { uiOperation(clearSavedMedia()); });
+  var openFileInput = panel.querySelector('#agy-anime-open-file');
+  listen(panel.querySelector('#agy-anime-open-choose'), 'click', function () { openFileInput.click(); });
+  listen(openFileInput, 'change', function () {
+    var file = openFileInput.files && openFileInput.files[0]; openFileInput.value = '';
+    if (file) uiOperation(setOpenAnimationFile(file));
+  });
+  listen(panel.querySelector('#agy-anime-open-url-form'), 'submit', function (e) {
+    e.preventDefault(); uiOperation(setOpenAnimationUrl(panel.querySelector('#agy-anime-open-url').value));
+  });
+  listen(panel.querySelector('#agy-anime-open-preview'), 'click', function () { uiOperation(playOpenAnimation()); });
   listen(panel.querySelector('#agy-anime-play'), 'click', resumeWallpaper);
   listen(panel, 'keydown', function (event) {
     event.stopPropagation();
@@ -162,7 +183,13 @@ function syncPanel() {
   if (!state.panel) return;
   state.panel.querySelector('#agy-anime-enabled').checked = settings.enabled;
   state.panel.querySelector('#agy-anime-glass').checked = settings.glass;
-  state.panel.querySelector('#agy-anime-floating').checked = settings.floatingButton;
+  state.panel.querySelector('#agy-anime-floating').checked = settings.showFab;
+  state.panel.querySelector('#agy-anime-open-enabled').checked = settings.openAnimEnabled;
+  state.panel.querySelector('#agy-anime-open-preview').disabled = settings.openAnimSource === 'none';
+  state.panel.querySelector('#agy-anime-open-source').textContent = settings.openAnimSource === 'file' ? 'Opening video saved on this device.' :
+    (settings.openAnimSource === 'url' ? 'Direct video URL selected.' : 'No opening video selected.');
+  var openUrlInput = state.panel.querySelector('#agy-anime-open-url');
+  if (doc.activeElement !== openUrlInput) openUrlInput.value = settings.openAnimUrl;
   Array.prototype.forEach.call(state.panel.querySelectorAll('[data-preset]'), function (button) {
     button.setAttribute('aria-pressed', settings.source === 'preset' && settings.preset === button.dataset.preset ? 'true' : 'false');
   });

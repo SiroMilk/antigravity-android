@@ -42,6 +42,39 @@ html.agy-anime-enabled body { isolation: isolate; }
   opacity: var(--agy-anime-dim, .28);
 }
 
+/* A native video opening, independent of the wallpaper canvas and its settings. */
+#agy-anime-open-animation {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483645;
+  overflow: hidden;
+  background: #080b13;
+  opacity: 1;
+  transition: opacity 380ms ease;
+}
+.agy-anime-open-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.agy-anime-open-skip {
+  position: absolute;
+  right: max(20px, env(safe-area-inset-right, 0px));
+  bottom: max(24px, env(safe-area-inset-bottom, 0px));
+  min-width: 58px;
+  min-height: 44px;
+  padding: 10px 17px;
+  border: 1px solid #ffffff40;
+  border-radius: 24px;
+  background: #080b1380;
+  color: #fffffff0;
+  font: 12px/1.5 system-ui, sans-serif;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
 /* Only known structural app surfaces; no global div opacity, text or editor recoloring. */
 html.agy-anime-enabled {
   --agy-anime-surface: rgba(14, 20, 35, .28);
@@ -132,6 +165,8 @@ html.agy-anime-enabled.agy-anime-glass #root :is(.user-input-buttons-container, 
 .agy-anime-panel *, .agy-anime-panel *::before, .agy-anime-panel *::after { box-sizing: border-box; }
 .agy-anime-panel button, .agy-anime-panel input, .agy-anime-panel select { font: inherit; }
 .agy-anime-panel button { cursor: pointer; }
+.agy-anime-panel button:disabled { opacity: .45; cursor: default; }
+#agy-anime-open-choose { margin-top: 12px; }
 .agy-anime-backdrop {
   position: absolute;
   inset: 0;
@@ -273,6 +308,7 @@ html.agy-anime-enabled.agy-anime-glass #root :is(.user-input-buttons-container, 
 
 /* Scoped, strong enough to beat the host's !important generic focus reset. */
 #agy-anime-panel :is(button, input, select):focus-visible,
+#agy-anime-open-animation button:focus-visible,
 #agy-anime-fab:focus-visible {
   outline: 2px solid #aadff0 !important;
   outline-offset: 3px !important;

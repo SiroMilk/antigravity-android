@@ -1,5 +1,7 @@
 /** Local Blob persistence and native image/video playback. Never persist ObjectURLs. */
 var mediaWrites = Promise.resolve();
+var openAnimWrites = Promise.resolve();
+var OPEN_ANIM_KEY = 'open-animation';
 
 function validateMediaUrl(value) {
   if (typeof value !== 'string' || !value.trim() || value.length > 4096) throw new Error('Enter a direct image or video URL (http or https).');
@@ -53,7 +55,8 @@ function openMediaDB() {
   state.dbPromise = state.dbPromise.catch(function (error) { state.dbPromise = null; throw error; });
   return state.dbPromise;
 }
-function mediaDBAction(action, value, reopened) {
+function mediaDBAction(action, value, key, reopened) {
+  key = key || 'active';
   return openMediaDB().then(function (db) {
     if (state.destroyed) throw abortError();
     return new Promise(function (resolve, reject) {
@@ -61,7 +64,7 @@ function mediaDBAction(action, value, reopened) {
       try {
         tx = db.transaction('files', action === 'get' ? 'readonly' : 'readwrite');
         var store = tx.objectStore('files');
-        var request = action === 'put' ? store.put(value, 'active') : (action === 'delete' ? store.delete('active') : store.get('active'));
+        var request = action === 'put' ? store.put(value, key) : (action === 'delete' ? store.delete(key) : store.get(key));
         request.onsuccess = function () { result = request.result; };
         tx.oncomplete = function () { resolve(result); };
         tx.onerror = tx.onabort = function () {
@@ -73,7 +76,7 @@ function mediaDBAction(action, value, reopened) {
         if (!reopened && (error.name === 'InvalidStateError' || error.name === 'NotFoundError')) {
           db.close();
           if (state.db === db) { state.db = null; state.dbPromise = null; }
-          resolve(mediaDBAction(action, value, true));
+          resolve(mediaDBAction(action, value, key, true));
         } else reject(error);
       }
     });
@@ -344,5 +347,44 @@ function clearSavedMedia() {
   var token = state.mediaRequest;
   return queueMediaWrite('delete', null, token).then(function () {
     setStatus('Local media removed from this device.'); return true;
+  });
+}
+
+/** Opening clips never share the wallpaper's 'active' key or selection token. */
+function setOpenAnimationFile(file) {
+  if (state.destroyed) return Promise.reject(abortError());
+  try {
+    if (!(file instanceof Blob) || !file.size) throw new Error('Choose a non-empty MP4 or WebM video.');
+    if (file.size > 100 * 1024 * 1024) throw new Error('Choose a video smaller than 100 MB to protect WebView storage.');
+    if (mediaKind(file.name || '', file.type) !== 'video') throw new Error('Open Animation needs an MP4 or WebM video.');
+  } catch (error) { return Promise.reject(error); }
+  cancelOpenAnimation();
+  var token = ++state.openAnimSelection;
+  var operation = openAnimWrites.catch(function () {}).then(function () {
+    if (state.destroyed || token !== state.openAnimSelection) throw abortError();
+    return mediaDBAction('put', { blob: file, name: (file.name || 'Opening video').slice(0, 180), kind: 'video', type: file.type }, OPEN_ANIM_KEY);
+  });
+  openAnimWrites = operation;
+  return operation.then(function () {
+    if (state.destroyed || token !== state.openAnimSelection) throw abortError();
+    settings.openAnimSource = 'file'; settings.openAnimUrl = '';
+    setStatus('Opening video saved on this device. Preview it, or enable it for the next launch.');
+    announceChange(true); return copySettings(settings);
+  });
+}
+function setOpenAnimationUrl(value) {
+  if (state.destroyed) return Promise.reject(abortError());
+  var url;
+  try { url = validateMediaUrl(value); } catch (error) { return Promise.reject(error); }
+  cancelOpenAnimation(); state.openAnimSelection++;
+  settings.openAnimSource = 'url'; settings.openAnimUrl = url;
+  setStatus('Opening video URL saved. Direct MP4 and WebM links work best.');
+  announceChange(true); return Promise.resolve(copySettings(settings));
+}
+function readOpenAnimationFile() {
+  return openAnimWrites.catch(function () {}).then(function () { return mediaDBAction('get', null, OPEN_ANIM_KEY); }).then(function (saved) {
+    if (!saved || !(saved.blob instanceof Blob) || !saved.blob.size) throw new Error('Saved opening video is missing. Choose the file again.');
+    if (mediaKind(saved.name || '', saved.blob.type) !== 'video') throw new Error('Saved opening media is not an MP4 or WebM video.');
+    return saved.blob;
   });
 }

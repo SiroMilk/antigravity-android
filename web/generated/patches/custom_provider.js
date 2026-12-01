@@ -400,6 +400,72 @@ var cpStore = (function () {
 
 /** Direct provider HTTP client; deliberately does not use core/CSRF helpers. */
 var cpClient = (function () {
+  var nativeRequests = Object.create(null), nativeEventsInstalled = false;
+  function nativeFetch(bridge, url, init, timeoutMs) {
+    // A single dispatcher multiplexes concurrent requests. Late events after
+    // cancellation/completion are ignored; never retry a native POST via fetch.
+    if (!nativeEventsInstalled) {
+      var previous = cpGlobal.__agyNativeHttpEvent;
+      cpGlobal.__agyNativeHttpEvent = function (id, type, payload) {
+        if (Object.prototype.hasOwnProperty.call(nativeRequests, id)) nativeRequests[id](type, payload);
+        else if (typeof previous === 'function') previous(id, type, payload);
+      };
+      nativeEventsInstalled = true;
+    }
+    return new Promise(function (resolve, reject) {
+      var id = cpId('cp-http'), opened = false, finished = false, streamController;
+      function detach() {
+        finished = true;
+        delete nativeRequests[id];
+        init.signal.removeEventListener('abort', onAbort);
+      }
+      function abortNative() {
+        try { if (typeof bridge.abortRequest === 'function') bridge.abortRequest(cpGlobal.__AG_NATIVE_BRIDGE_TOKEN__ || '', id); } catch (_) { /* Local cleanup still runs. */ }
+      }
+      function fail(error) {
+        if (finished) return;
+        detach();
+        if (streamController) streamController.error(error);
+        reject(error);
+        abortNative();
+      }
+      function onAbort() {
+        var error = new Error('Request cancelled (aborted).'); error.name = 'AbortError'; fail(error);
+      }
+      var stream = new cpGlobal.ReadableStream({
+        start: function (controller) { streamController = controller; },
+        cancel: function () { if (!finished) { detach(); abortNative(); } }
+      });
+      nativeRequests[id] = function (type, payload) {
+        if (finished) return;
+        try {
+          if (type === 'error') { fail(new Error(String(payload || 'Native HTTP request failed.'))); return; }
+          if (type === 'open') {
+            if (opened) throw new Error('Native HTTP response opened twice.');
+            var response = new cpGlobal.Response(stream, { status: payload.status, statusText: payload.statusText || '', headers: payload.headers || {} });
+            opened = true; resolve(response);
+          } else if (type === 'chunk') {
+            if (!opened) throw new Error('Native HTTP body arrived before response headers.');
+            // Preserve raw UTF-8 bytes across native chunks. streamResponse's
+            // streaming TextDecoder (and Response.text/json) handles split codepoints.
+            var binary = cpGlobal.atob(payload), bytes = new Uint8Array(binary.length);
+            for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            streamController.enqueue(bytes);
+          } else if (type === 'end') {
+            if (!opened) throw new Error('Native HTTP request ended before response headers.');
+            detach(); streamController.close();
+          }
+        } catch (error) { fail(error); }
+      };
+      init.signal.addEventListener('abort', onAbort, { once: true });
+      if (init.signal.aborted) { onAbort(); return; }
+      try {
+        var requestHeaders = Object.create(null);
+        init.headers.forEach(function (value, key) { requestHeaders[key] = value; });
+        bridge.startRequest(cpGlobal.__AG_NATIVE_BRIDGE_TOKEN__ || '', id, JSON.stringify({ url: url, method: init.method, headers: requestHeaders, body: init.body || null, timeoutMs: timeoutMs }));
+      } catch (error) { fail(error); }
+    });
+  }
   function safeError(profile, text) {
     var out = String(text || 'Provider request failed.');
     var secrets = [profile.apiKey];
@@ -420,7 +486,9 @@ var cpClient = (function () {
   }
   function begin(profile, path, body, opts) {
     opts = opts || {};
-    if (typeof cpGlobal.fetch !== 'function') throw new Error('This WebView does not support fetch.');
+    var bridge = cpGlobal.AgyNativeHttp;
+    var useNative = !!bridge && typeof bridge.startRequest === 'function' && !!cpGlobal.__AG_NATIVE_BRIDGE_TOKEN__;
+    if (!useNative && typeof cpGlobal.fetch !== 'function') throw new Error('This WebView does not support fetch.');
     var controller = new AbortController();
     var timedOut = false;
     var timeoutMs = cpNumber(opts.timeoutMs, body ? 180000 : 20000, 1, 1800000, true, 'Timeout');
@@ -436,11 +504,12 @@ var cpClient = (function () {
     }
     async function request() {
       if (controller.signal.aborted) throw new Error('Request cancelled (aborted).');
-      var response = await cpGlobal.fetch(profile.baseUrl + path, {
+      var init = {
         method: body ? 'POST' : 'GET', headers: headers(profile, !!body),
         body: body ? JSON.stringify(body) : undefined, signal: controller.signal,
         credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer'
-      });
+      };
+      var response = await (useNative ? nativeFetch(bridge, profile.baseUrl + path, init, timeoutMs) : cpGlobal.fetch(profile.baseUrl + path, init));
       if (!response.ok) {
         var detail = '';
         try {
@@ -462,7 +531,7 @@ var cpClient = (function () {
           var aborted = new Error('Request cancelled (aborted).'); aborted.name = 'AbortError'; return aborted;
         }
         var text = err && err.message ? err.message : String(err);
-        if (/failed to fetch|networkerror|network request failed|load failed/i.test(text)) text += ' Check the URL, TLS certificate, CORS permissions and Android network access. HTTP endpoints may be blocked by mixed-content rules.';
+        if (/failed to fetch|networkerror|network request failed|load failed/i.test(text)) text += useNative ? ' Check the URL, TLS certificate and Android network access.' : ' Check the URL, TLS certificate, CORS permissions and Android network access. HTTP endpoints may be blocked by mixed-content rules.';
         var next = new Error(safeError(profile, text));
         if (err && err.status) next.status = err.status;
         return next;
@@ -1220,7 +1289,7 @@ var cpUI = (function () {
       '<label class="agy-cp-full">Custom headers (JSON)<textarea name="customHeaders" class="agy-cp-mono" rows="3" spellcheck="false" placeholder=\'{"X-Custom-Header":"value"}\' data-cp-lock></textarea></label></div>' +
       '<div class="agy-cp-form-actions"><button type="submit" class="agy-cp-button agy-cp-primary" data-cp-lock>Save profile</button><button type="button" class="agy-cp-button" data-cp-action="fetch-models" data-cp-lock>Fetch Models</button><button type="button" class="agy-cp-button" data-cp-action="test" data-cp-lock>Test</button></div></form>' +
       '<div id="agy-cp-provider-status" class="agy-cp-status" role="status" aria-live="polite"></div>' +
-      '<p class="agy-cp-hint">Test checks GET /models only; it does not generate a paid completion. A provider without model discovery can still chat with a manually entered model ID. Direct browser access requires provider CORS support; HTTPS pages may block local HTTP.</p>' +
+      '<p class="agy-cp-hint">Test checks GET /models only; it does not generate a paid completion. A provider without model discovery can still chat with a manually entered model ID. Android uses the native HTTP bridge when available. Browser fallback requires provider CORS support; HTTPS pages may block local HTTP.</p>' +
       '<details id="agy-cp-transfer-details" class="agy-cp-transfer"><summary>Import / export · OpenCode compatible</summary><p class="agy-cp-hint">Imports replace saved profiles, not history. Supports legacy provider/options and native providers/settings JSON. Environment/file references cannot resolve in this browser: enter keys manually. Other OpenCode agents, permissions and tools are not imported. Custom extraBody can contain secrets: review every export.</p><label class="agy-cp-check"><input id="agy-cp-include-secrets" type="checkbox">Include API keys and custom headers (sensitive)</label><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="export" data-cp-lock>Export JSON</button><button type="button" class="agy-cp-button" data-cp-action="export-opencode" data-cp-lock>Export opencode.json</button><button type="button" class="agy-cp-button" data-cp-action="choose-file" data-cp-lock>Open JSON file</button><input id="agy-cp-import-file" type="file" accept="application/json,.json" hidden></div><label for="agy-cp-transfer">Configuration JSON</label><textarea id="agy-cp-transfer" class="agy-cp-mono" rows="6" spellcheck="false" placeholder="Export appears here, or paste opencode.json or native configuration." data-cp-lock></textarea><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="copy-config">Copy JSON</button><button type="button" class="agy-cp-button" data-cp-action="download">Download JSON</button><button type="button" class="agy-cp-button" data-cp-action="import" data-cp-lock>Import JSON</button><button type="button" class="agy-cp-button" data-cp-action="import-opencode" data-cp-lock>Import from opencode.json</button></div></details>' +
       '<p class="agy-cp-privacy">Keys, custom headers and conversations are stored in this WebView’s localStorage. Other scripts running here can read them. Do not use untrusted extensions or share exports containing secrets.</p></div></section>';
     cpDoc.body.appendChild(root);
@@ -1342,6 +1411,11 @@ var cpUI = (function () {
     close: close,
     updateTheme: updateTheme,
     isOpen: function () { return !!root && !root.hidden; },
+    openModel: function (providerId, modelId) {
+      this.open('chat');
+      if (busy) { status('Stop the current generation before changing models.'); return; }
+      safely(function () { cpStore.setModel(providerId, modelId); cpStore.setActive(providerId); });
+    },
     open: function (whichTab) {
       if (!ensure()) { cpDoc.addEventListener('DOMContentLoaded', function () { cpUI.open(whichTab); }, { once: true }); return; }
       if (root.hidden) returnFocus = cpDoc.activeElement;
@@ -1383,10 +1457,119 @@ cpGlobal.AgyCustomProvider = Object.freeze({
 });
 
 /** Last fragment: stylesheet, optional launcher and a DOM-ready mount. */
+function cpInstallModelMenu() {
+  var panelSelector = '[data-testid="model-selector-panel"]';
+  var menuSelector = panelSelector + ',[role="menu"],[role="listbox"],[role="dialog"],[data-slot="drawer-content"],[data-slot="sheet-content"]';
+  var ownSelector = '#agy-custom-provider,#agy-custom-provider-launcher,[data-agy-cp-injected]';
+  var records = new WeakMap(), timer = null, revision = 0;
+  function own(node) {
+    var element = node && (node.nodeType === 1 ? node : node.parentElement);
+    return !!(element && element.closest(ownSelector));
+  }
+  function text(node) { return (node.textContent || '').replace(/\s+/g, ' ').trim(); }
+  function usageRow(menu) {
+    var nodes = menu.querySelectorAll('button,a,[role="menuitem"],span');
+    for (var i = 0; i < nodes.length; i++) {
+      if (!own(nodes[i]) && /^View Usage$/i.test(text(nodes[i]))) return nodes[i];
+    }
+    return null;
+  }
+  function isModelMenu(menu, usage) {
+    if (own(menu) || menu.closest('[hidden],[aria-hidden="true"],[data-state="closed"]')) return false;
+    if (menu.matches(panelSelector)) return true;
+    // Prefer the inner host panel, not its popover/dialog ancestor.
+    if (menu.querySelector(panelSelector)) return false;
+    if (usage) return true;
+    var titled = /^Models?$/i.test(menu.getAttribute('aria-label') || '');
+    menu.querySelectorAll('h1,h2,h3,[role="heading"]').forEach(function (heading) { if (/^Models?$/i.test(text(heading))) titled = true; });
+    var models = Array.prototype.filter.call(menu.querySelectorAll('button,[role="menuitem"],[role="option"],[data-testid="model-selector-effort-group"]'), function (row) {
+      return !own(row) && /^(Gemini|Claude|GPT|OpenAI|Grok|DeepSeek|Llama)\b/i.test(text(row));
+    });
+    // Some menu portals put the Model heading outside the menu content.
+    return models.length > 0 && (titled || models.filter(function (row) { return !models.some(function (other) { return other !== row && other.contains(row); }); }).length >= 2);
+  }
+  function openFromMenu(menu, providerId, modelId) {
+    // Use the host's dismiss handler instead of removing React-owned nodes.
+    var target = cpDoc.activeElement && menu.contains(cpDoc.activeElement) ? cpDoc.activeElement : menu;
+    target.dispatchEvent(new cpGlobal.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+    cpGlobal.setTimeout(function () {
+      if (providerId) cpUI.openModel(providerId, modelId);
+      else cpUI.open('providers');
+    }, 0);
+  }
+  function render(menu, usage) {
+    var record = records.get(menu), section = record && record.section;
+    // A host clone may preserve our marker but not its click handlers. Rebuild
+    // only that foreign copy and retain the live section across normal scans.
+    Array.prototype.forEach.call(menu.children, function (child) {
+      if (child !== section && child.getAttribute('data-agy-cp-injected') === '1') child.remove();
+    });
+    if (!section || section.parentElement !== menu) {
+      section = cpElement('div', 'agy-cp-menu');
+      section.setAttribute('data-agy-cp-injected', '1');
+      section.setAttribute('role', 'group'); section.setAttribute('aria-label', 'Custom Providers');
+      record = { section: section, revision: -1 }; records.set(menu, record);
+      section.addEventListener('pointerdown', function (event) { event.stopPropagation(); });
+      section.addEventListener('click', function (event) {
+        var button = event.target.closest('button');
+        if (!button || !section.contains(button)) return;
+        event.preventDefault(); event.stopPropagation();
+        openFromMenu(menu, button.dataset.cpMenuProvider, button.dataset.cpMenuModel);
+      });
+    }
+    if (record.revision !== revision) {
+      section.replaceChildren(cpElement('div', 'agy-cp-menu-heading', 'Custom Providers'));
+      var active = cpStore.active();
+      cpStore.list().forEach(function (provider) {
+        provider.models.forEach(function (model) {
+          var button = cpElement('button', 'agy-cp-menu-item'); button.type = 'button';
+          button.dataset.cpMenuProvider = provider.id; button.dataset.cpMenuModel = model.modelId;
+          button.setAttribute('aria-pressed', String(!!active && active.id === provider.id && active.model === model.modelId));
+          var label = cpElement('span', 'agy-cp-menu-label');
+          label.appendChild(cpElement('span', 'agy-cp-menu-name', model.displayName || model.modelId));
+          label.appendChild(cpElement('small', 'agy-cp-menu-provider', provider.name));
+          button.appendChild(label); button.appendChild(cpElement('span', 'agy-cp-menu-badge', 'Custom'));
+          section.appendChild(button);
+        });
+      });
+      var manage = cpElement('button', 'agy-cp-menu-item agy-cp-menu-manage', '+ Manage Custom Providers');
+      manage.type = 'button'; manage.setAttribute('data-cp-menu-manage', '1'); section.appendChild(manage);
+      record.revision = revision;
+    }
+    // Keep the footer's own wrappers intact, with the custom catalog above it.
+    var before = usage;
+    while (before && before.parentElement !== menu) before = before.parentElement;
+    if (section.parentElement !== menu || section.nextElementSibling !== before) menu.insertBefore(section, before);
+  }
+  function scan() {
+    timer = null;
+    var candidates = Array.prototype.filter.call(cpDoc.querySelectorAll(menuSelector), function (menu) { return isModelMenu(menu, usageRow(menu)); });
+    candidates.forEach(function (menu) {
+      if (!candidates.some(function (other) { return other !== menu && menu.contains(other); })) render(menu, usageRow(menu));
+    });
+  }
+  function schedule() { if (timer === null) timer = cpGlobal.setTimeout(scan, 150); }
+  cpStore.subscribe(function () { revision++; schedule(); });
+  if (cpGlobal.MutationObserver) {
+    var observer = new cpGlobal.MutationObserver(function (changes) {
+      if (changes.some(function (change) {
+        if (own(change.target)) return false;
+        if (change.type !== 'childList') return true;
+        return Array.prototype.some.call(change.addedNodes, function (node) { return !own(node); }) || Array.prototype.some.call(change.removedNodes, function (node) {
+          return !own(node) || (node.nodeType === 1 && node.getAttribute('data-agy-cp-injected') === '1');
+        });
+      })) schedule();
+    });
+    observer.observe(cpDoc.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'data-state'] });
+  }
+  scan();
+}
 function cpInstall() {
   var options = cpGlobal.__AG_CUSTOM_PROVIDER_OPTIONS__ || {};
+  var started = false;
   function start() {
-    if (!cpDoc.body) return;
+    if (!cpDoc.body || started) return;
+    started = true;
     if (!cpDoc.getElementById('agy-custom-provider-style')) {
       var stylesheet = cpDoc.createElement('link');
       stylesheet.id = 'agy-custom-provider-style'; stylesheet.rel = 'stylesheet';
@@ -1399,7 +1582,7 @@ function cpInstall() {
       stylesheet.href = cssUrl;
       (cpDoc.head || cpDoc.documentElement).appendChild(stylesheet);
     }
-    if (options.launcher !== false && !cpDoc.getElementById('agy-custom-provider-launcher')) {
+    if (options.launcher === true && !cpDoc.getElementById('agy-custom-provider-launcher')) {
       var launcher = cpElement('button', 'agy-cp-launcher', '✦ Custom AI');
       launcher.id = 'agy-custom-provider-launcher'; launcher.type = 'button';
       launcher.setAttribute('aria-label', 'Open custom AI provider chat'); launcher.setAttribute('aria-haspopup', 'dialog');
@@ -1409,6 +1592,7 @@ function cpInstall() {
     }
     cpUI.mount();
     cpUI.updateTheme();
+    cpInstallModelMenu();
   }
   if (cpDoc.readyState === 'loading') cpDoc.addEventListener('DOMContentLoaded', start, { once: true });
   else start();

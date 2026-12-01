@@ -361,7 +361,7 @@ var cpUI = (function () {
       '<label class="agy-cp-full">Custom headers (JSON)<textarea name="customHeaders" class="agy-cp-mono" rows="3" spellcheck="false" placeholder=\'{"X-Custom-Header":"value"}\' data-cp-lock></textarea></label></div>' +
       '<div class="agy-cp-form-actions"><button type="submit" class="agy-cp-button agy-cp-primary" data-cp-lock>Save profile</button><button type="button" class="agy-cp-button" data-cp-action="fetch-models" data-cp-lock>Fetch Models</button><button type="button" class="agy-cp-button" data-cp-action="test" data-cp-lock>Test</button></div></form>' +
       '<div id="agy-cp-provider-status" class="agy-cp-status" role="status" aria-live="polite"></div>' +
-      '<p class="agy-cp-hint">Test checks GET /models only; it does not generate a paid completion. A provider without model discovery can still chat with a manually entered model ID. Direct browser access requires provider CORS support; HTTPS pages may block local HTTP.</p>' +
+      '<p class="agy-cp-hint">Test checks GET /models only; it does not generate a paid completion. A provider without model discovery can still chat with a manually entered model ID. Android uses the native HTTP bridge when available. Browser fallback requires provider CORS support; HTTPS pages may block local HTTP.</p>' +
       '<details id="agy-cp-transfer-details" class="agy-cp-transfer"><summary>Import / export · OpenCode compatible</summary><p class="agy-cp-hint">Imports replace saved profiles, not history. Supports legacy provider/options and native providers/settings JSON. Environment/file references cannot resolve in this browser: enter keys manually. Other OpenCode agents, permissions and tools are not imported. Custom extraBody can contain secrets: review every export.</p><label class="agy-cp-check"><input id="agy-cp-include-secrets" type="checkbox">Include API keys and custom headers (sensitive)</label><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="export" data-cp-lock>Export JSON</button><button type="button" class="agy-cp-button" data-cp-action="export-opencode" data-cp-lock>Export opencode.json</button><button type="button" class="agy-cp-button" data-cp-action="choose-file" data-cp-lock>Open JSON file</button><input id="agy-cp-import-file" type="file" accept="application/json,.json" hidden></div><label for="agy-cp-transfer">Configuration JSON</label><textarea id="agy-cp-transfer" class="agy-cp-mono" rows="6" spellcheck="false" placeholder="Export appears here, or paste opencode.json or native configuration." data-cp-lock></textarea><div class="agy-cp-form-actions"><button type="button" class="agy-cp-button" data-cp-action="copy-config">Copy JSON</button><button type="button" class="agy-cp-button" data-cp-action="download">Download JSON</button><button type="button" class="agy-cp-button" data-cp-action="import" data-cp-lock>Import JSON</button><button type="button" class="agy-cp-button" data-cp-action="import-opencode" data-cp-lock>Import from opencode.json</button></div></details>' +
       '<p class="agy-cp-privacy">Keys, custom headers and conversations are stored in this WebView’s localStorage. Other scripts running here can read them. Do not use untrusted extensions or share exports containing secrets.</p></div></section>';
     cpDoc.body.appendChild(root);
@@ -483,6 +483,11 @@ var cpUI = (function () {
     close: close,
     updateTheme: updateTheme,
     isOpen: function () { return !!root && !root.hidden; },
+    openModel: function (providerId, modelId) {
+      this.open('chat');
+      if (busy) { status('Stop the current generation before changing models.'); return; }
+      safely(function () { cpStore.setModel(providerId, modelId); cpStore.setActive(providerId); });
+    },
     open: function (whichTab) {
       if (!ensure()) { cpDoc.addEventListener('DOMContentLoaded', function () { cpUI.open(whichTab); }, { once: true }); return; }
       if (root.hidden) returnFocus = cpDoc.activeElement;

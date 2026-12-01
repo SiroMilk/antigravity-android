@@ -26,6 +26,7 @@ public final class WebViewHost {
     private final OAuthManager oauth;
     private final AndroidBridge bridge;
     private final WebView webView;
+    private final NativeHttpBridge nativeHttpBridge;
     private Listener listener;
 
     public WebViewHost(Context context, ThemeManager theme, OAuthManager oauth,
@@ -35,6 +36,8 @@ public final class WebViewHost {
         this.oauth = oauth;
         this.bridge = bridge;
         this.webView = WebViewFactory.create(context, bridge, theme);
+        this.nativeHttpBridge = new NativeHttpBridge(webView, bridge.getBlobBridgeToken());
+        this.webView.addJavascriptInterface(nativeHttpBridge, "AgyNativeHttp");
         this.webView.setWebChromeClient(new AgyWebChromeClient(
                 new PopupWindowHandler(context, oauth), fileChooserCallback));
         this.webView.setWebViewClient(new AgyWebViewClient(
@@ -66,6 +69,12 @@ public final class WebViewHost {
 
     public WebView getWebView() {
         return webView;
+    }
+
+    /** Must run before the owning activity destroys the WebView. */
+    public void shutdown() {
+        nativeHttpBridge.shutdown();
+        webView.removeJavascriptInterface("AgyNativeHttp");
     }
 
     /** Releases WebView renderer caches; safe to call repeatedly. */
