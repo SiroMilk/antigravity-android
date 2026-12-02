@@ -58,9 +58,13 @@ html.agy-anime-enabled body { isolation: isolate; }
   height: 100%;
   object-fit: cover;
   pointer-events: none;
-  transform: scale(1);
+  background: #080b13;
+  transform: scale(1.36);
   transform-origin: 50% 50%;
   transition: opacity 220ms ease, transform 560ms cubic-bezier(.2, .65, .3, 1);
+}
+#agy-anime-open-animation.is-zooming .agy-anime-open-video {
+  transform: scale(1.58);
 }
 .agy-anime-open-hint {
   position: absolute;

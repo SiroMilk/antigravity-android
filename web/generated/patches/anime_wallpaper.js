@@ -1173,7 +1173,7 @@ function playOpenAnimation() {
         // One decoder keeps the adjacent cuts seamless. Never extend this
         // wall-clock bound on progress: a stalled opening must still finish.
         timer = window.setTimeout(function () { dismiss(true); }, 4500);
-        if (video.readyState >= 1) seekBuiltin(20.0);
+        if (video.readyState >= 1) seekBuiltin(25.5);
         return;
       }
       if (video.readyState < 2) { dismiss(); return; }
@@ -1213,7 +1213,7 @@ function playOpenAnimation() {
       on(element, 'error', function () { failed(element); });
       on(element, 'ended', function () {
         if (builtin) {
-          if (gated && phase === 'idle') seekBuiltin(16.5);
+          if (gated && phase === 'idle') seekBuiltin(22.5);
           else dismiss(true);
         } else if (!gated || (isEnter && phase === 'entering')) dismiss();
       });
@@ -1225,12 +1225,12 @@ function playOpenAnimation() {
       });
       if (isEnter) on(element, 'timeupdate', function () { if (phase === 'entering' && !fading) enteringDeadline(); });
       if (builtin) {
-        on(element, 'loadedmetadata', function () { seekBuiltin(gated && phase === 'idle' ? 16.5 : 20.0); });
+        on(element, 'loadedmetadata', function () { seekBuiltin(gated && phase === 'idle' ? 22.5 : 25.5); });
         on(element, 'timeupdate', function () {
           if (closed || fading) return;
           if (gated && phase === 'idle') {
-            if (element.currentTime >= 20.0) seekBuiltin(16.5);
-          } else if (element.currentTime >= 24.5) { element.pause(); dismiss(true); }
+            if (element.currentTime >= 25.5) seekBuiltin(22.5);
+          } else if (element.currentTime >= 29.0) { element.pause(); dismiss(true); }
         });
       }
       overlay.appendChild(element); return element;

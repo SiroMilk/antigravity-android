@@ -1,5 +1,6 @@
 package com.agy.ui.webview;
 
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Message;
 import android.util.Log;
@@ -22,6 +23,7 @@ public final class AgyWebChromeClient extends WebChromeClient {
 
     private final PopupWindowHandler popupHandler;
     private final FileChooserCallback fileChooserCallback;
+    private Bitmap transparentPoster;
 
     public AgyWebChromeClient(PopupWindowHandler popupHandler, FileChooserCallback fileChooserCallback) {
         this.popupHandler = popupHandler;
@@ -30,6 +32,14 @@ public final class AgyWebChromeClient extends WebChromeClient {
 
     public AgyWebChromeClient(PopupWindowHandler popupHandler) {
         this(popupHandler, null);
+    }
+
+    @Override
+    public Bitmap getDefaultVideoPoster() {
+        if (transparentPoster == null || transparentPoster.isRecycled()) {
+            transparentPoster = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+        }
+        return transparentPoster;
     }
 
     @Override
