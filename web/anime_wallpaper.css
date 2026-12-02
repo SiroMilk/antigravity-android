@@ -66,8 +66,7 @@ html.agy-anime-enabled body { isolation: isolate; }
 #agy-anime-open-animation.is-zooming .agy-anime-open-video {
   transform: scale(1.58);
 }
-.agy-anime-open-art,
-.agy-anime-open-fx {
+.agy-anime-gate3d {
   position: absolute;
   inset: 0;
   display: block;
@@ -75,24 +74,17 @@ html.agy-anime-enabled body { isolation: isolate; }
   height: 100%;
   pointer-events: none;
 }
-.agy-anime-open-art {
-  max-width: none;
-  object-fit: cover;
-  transform: scale(1);
-  transform-origin: 50% 34%;
-  animation: agy-gate-kenburns 18s ease-in-out infinite alternate;
-  transition: transform 680ms cubic-bezier(.16, .5, .18, 1);
-  will-change: transform;
-  user-select: none;
-  -webkit-user-drag: none;
-}
 #agy-anime-open-animation.is-builtin .agy-anime-open-bloom {
-  background: radial-gradient(ellipse at 50% 34%, #fffef8 0%, #fff5dbf2 30%, #ffe8b8c9 65%, #fff8e59c 100%);
+  background: radial-gradient(ellipse at 50% 43%, #fffef8 0%, #fff5db 50%, #ffe8b8 100%);
 }
 #agy-anime-open-animation.is-builtin.is-zooming .agy-anime-open-bloom {
-  animation: agy-gate-bloom 680ms cubic-bezier(.2, .65, .3, 1) both;
+  animation: agy-gate3d-bloom 950ms cubic-bezier(.2, .65, .3, 1) both;
 }
-@keyframes agy-gate-kenburns { from { transform: scale(1); } to { transform: scale(1.04); } }
+#agy-anime-open-animation.is-builtin.is-dissolving {
+  animation: agy-gate3d-dissolve 950ms linear both;
+}
+@keyframes agy-gate3d-bloom { 0%, 64% { opacity: 0; } 92%, 100% { opacity: 1; } }
+@keyframes agy-gate3d-dissolve { 0%, 78% { opacity: 1; } 100% { opacity: 0; } }
 .agy-anime-open-hint {
   position: absolute;
   right: 20px;
@@ -134,6 +126,7 @@ html.agy-anime-enabled body { isolation: isolate; }
   letter-spacing: .04em;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+  pointer-events: auto;
 }
 
 /* Only known structural app surfaces; no global div opacity, text or editor recoloring. */
@@ -388,8 +381,7 @@ html.agy-anime-enabled.agy-anime-glass #root :is(.user-input-buttons-container, 
   .agy-anime-preset small { font-size: 9px; margin-left: 5px; margin-right: 5px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .agy-anime-drawer, .agy-anime-open-hint, .agy-anime-open-art { animation: none; }
-  .agy-anime-open-art { transition: none; will-change: auto; }
+  .agy-anime-drawer, .agy-anime-open-hint { animation: none; }
   #agy-anime-open-animation.is-builtin.is-zooming .agy-anime-open-bloom { animation: none; }
   .agy-anime-open-video { transition: opacity 80ms ease; }
 }

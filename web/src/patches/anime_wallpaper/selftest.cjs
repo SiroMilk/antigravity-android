@@ -8,14 +8,13 @@ const path = require('node:path');
 const http = require('node:http');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
-const fragments = ['config.js', 'scenes.js', 'media.js', 'ui.js', 'install.js', 'public-api.js'];
+const fragments = ['config.js', 'scenes.js', 'media.js', 'ui.js', 'gate3d.js', 'install.js', 'public-api.js'];
 const web = path.resolve(__dirname, '../../..');
 const available = fragments.every(name => fs.existsSync(path.join(__dirname, name)));
-assert.ok(available, 'wallpaper feature must provide its six executable fragments');
+assert.ok(available, 'wallpaper feature must provide all executable fragments');
 const bundle = '(function(){\n' + fragments.map(name => fs.readFileSync(path.join(__dirname, name), 'utf8')).join('\n') + '\n})();';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDAAAAABJRU5ErkJggg==', 'base64');
 const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
-const suzume = fs.readFileSync(path.join(web, 'assets/suzume_gate.png'));
 let webm;
 const page = `<!doctype html><html class="dark"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/compiled_tailwind.css"><link rel="stylesheet" href="/anime_wallpaper.css"><style>html,body{margin:0;height:100%;background:#101010;color:#ddd}#root,main{height:100%}pre{background:#161b24;padding:16px}</style></head><body><div id="root"><main class="theme-standalone bg-background"><section class="bg-sidebar"><h1>Antigravity</h1><p>Wallpaper readability fixture</p><pre id="code">const readable = true;</pre></section></main></div><script src="/wallpaper.js"></script></body></html>`;
 const server = http.createServer((req, res) => {
@@ -23,9 +22,6 @@ const server = http.createServer((req, res) => {
   else if (req.url === '/fixture.png') { res.setHeader('Content-Type', 'image/png'); res.end(png); }
   else if (req.url === '/fixture.gif') { res.setHeader('Content-Type', 'image/gif'); res.end(gif); }
   else if ((req.url === '/fixture.webm' || req.url === '/door.webm') && webm) { res.setHeader('Content-Type', 'video/webm'); res.end(webm); }
-  else if (req.url === '/assets/suzume_gate.png') {
-    res.setHeader('Content-Type', 'image/png'); res.setHeader('Content-Length', suzume.length); res.end(suzume);
-  }
   else if (req.url === '/invalid.webm') { res.writeHead(404); res.end(); }
   else if (req.url === '/anime_wallpaper.css' || req.url === '/compiled_tailwind.css') {
     res.setHeader('Content-Type', 'text/css; charset=utf-8'); res.end(fs.readFileSync(path.join(web, req.url.slice(1))));
@@ -68,6 +64,7 @@ async function ready() {
     const media=document.querySelector('#agy-anime-open-animation video, #agy-anime-media video, #agy-anime-media img');
     throw Error('Wallpaper recovery timed out: '+JSON.stringify({
       probe:window.AgyAnimeWallpaper && AgyAnimeWallpaper.probe(), hidden:document.hidden,
+      gate:document.querySelector('#agy-anime-open-animation')?.outerHTML.slice(0,1200),
       media:media && {tag:media.tagName,paused:media.paused,seeking:media.seeking,readyState:media.readyState,error:media.error && media.error.code,src:media.getAttribute('src'),duration:media.duration,time:media.currentTime,network:media.networkState,
         buffered:media.buffered && Array.from({length:media.buffered.length},(_,i)=>[media.buffered.start(i),media.buffered.end(i)]),
         seekable:media.seekable && Array.from({length:media.seekable.length},(_,i)=>[media.seekable.start(i),media.seekable.end(i)])}
@@ -85,19 +82,22 @@ async function test(name, expression) {
   const origin = 'http://127.0.0.1:' + server.address().port;
   profile = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), 'agy-anime-test-'));
   const binary = process.env.CHROME_BIN || path.join(process.env.PREFIX || '/usr', 'lib/chromium/chrome');
-  const flags = ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'];
+  // Termux's ARM64 SwiftShader crashes even for a constant-color triangle.
+  // Mesa's surfaceless GL/EGL path executes the real shaders instead of skipping them.
+  const viaSu = process.env.CHROME_VIA_SU === '1';
+  const flags = ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--use-gl=angle', '--use-angle='+(viaSu?'gl-egl':'swiftshader-webgl'), '--use-cmd-decoder=passthrough', '--ignore-gpu-blocklist', '--enable-unsafe-swiftshader', '--disable-accelerated-video-decode', '--disable-accelerated-video-encode', '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'];
   // Some Android setups deny app-domain symlink reads. Opt in to su's domain,
   // keeping our original UID; do not relabel libraries or run the browser as root.
-  const viaSu = process.env.CHROME_VIA_SU === '1';
   const quote = text => "'" + text.replace(/'/g, "'\\''") + "'";
   chrome = spawn(viaSu ? path.join(process.env.PREFIX, 'bin/su') : binary,
     viaSu ? [String(process.getuid()), '-c', 'exec ' + [binary, ...flags].map(quote).join(' ')] : flags,
-    { stdio: ['ignore', 'ignore', 'pipe'] });
+    { stdio: ['ignore', 'ignore', 'pipe'], env: {...process.env, ...(viaSu?{LIBGL_ALWAYS_SOFTWARE:'1',EGL_PLATFORM:'surfaceless'}:{})} });
   const endpoint = await new Promise((resolve, reject) => {
     let log = '';
     const timeout = setTimeout(() => reject(new Error('Chromium launch timed out: ' + log.slice(-1500))), 15000);
     chrome.once('error', error => { clearTimeout(timeout); reject(error); });
     chrome.stderr.on('data', chunk => {
+      if (process.env.CHROME_LOG) process.stderr.write(chunk);
       log += chunk;
       const match = log.match(/DevTools listening on (ws:\/\/[^\s]+)/);
       if (match) { clearTimeout(timeout); resolve(match[1]); }
@@ -110,7 +110,8 @@ async function test(name, expression) {
   socket = new WebSocket(target.webSocketDebuggerUrl);
   socket.addEventListener('message', event => {
     const data = JSON.parse(event.data);
-    if (data.method === 'Runtime.exceptionThrown') runtimeErrors.push(data.params.exceptionDetails.text);
+    if (data.method === 'Runtime.consoleAPICalled' && data.params.args.some(arg=>/Ever-After WebGL fallback:|GATE_SOFTWARE_FPS/.test(String(arg.value)))) console.log(...data.params.args.map(arg=>arg.value));
+    if (data.method === 'Runtime.exceptionThrown') { const error=data.params.exceptionDetails.exception?.description || data.params.exceptionDetails.text;runtimeErrors.push(error);console.error(error); }
     if (!data.id) return;
     const pending = waiting.get(data.id);
     if (!pending) return;
@@ -137,15 +138,13 @@ async function test(name, expression) {
     const s=AgyAnimeWallpaper.getSettings();
     return s.openAnimTapToEnter===true && s.openAnimEnterSource==='none' && s.openAnimEnterUrl==='';
   })()`);
-  await test('the bundled portrait PNG fills the gate without a video decoder or MP4 request', `(async () => {
-    const overlay=document.querySelector('#agy-anime-open-animation'), art=overlay.querySelector('.agy-anime-open-art');
-    if(!art || art.tagName!=='IMG' || overlay.querySelector('video'))return false;
-    await wallpaperUntil(()=>art.complete && art.naturalWidth>0);
+  await test('built-in gate renders a procedural depth scene without an image or video decoder', `(async () => {
+    const overlay=document.querySelector('#agy-anime-open-animation'), art=overlay.querySelector('.agy-anime-gate3d');
+    if(!art || art.tagName!=='CANVAS' || overlay.querySelector('video,img'))return false;
     const style=getComputedStyle(art), rect=art.getBoundingClientRect();
     const hint=overlay.querySelector('.agy-anime-open-hint'), skip=overlay.querySelector('button');
-    return art.getAttribute('src')==='./assets/suzume_gate.png' && art.alt==='' && art.naturalWidth===1080 && art.naturalHeight===1528 &&
-      style.objectFit==='cover' && style.animationName==='agy-gate-kenburns' && rect.width>=innerWidth && rect.height>=innerHeight &&
-      !performance.getEntriesByType('resource').some(item=>item.name.endsWith('.mp4')) &&
+    return art.width>0 && art.height>0 && style.pointerEvents==='none' && rect.width===innerWidth && rect.height===innerHeight &&
+      !performance.getEntriesByType('resource').some(item=>/suzume_gate|\.mp4/.test(item.name)) &&
       overlay.dataset.phase==='idle' && hint.textContent==='Tap anywhere to enter' &&
       skip.getBoundingClientRect().top<80 && skip.getBoundingClientRect().right>innerWidth-80;
   })()`);
@@ -154,40 +153,63 @@ async function test(name, expression) {
     const screenshot=await command('Page.captureScreenshot', {format:'png',captureBeyondViewport:false});
     fs.writeFileSync(path.join(process.env.ANIME_QA_DIR,'gate-idle.png'),Buffer.from(screenshot.data,'base64'));
   }
-  await test('built-in FX paints transparent high-DPR light and water at a bounded 60fps cadence', `(async () => {
-    const fx=document.querySelector('.agy-anime-open-fx');if(!fx)return false;
-    const context=fx.getContext('2d'), clear=context.clearRect;let frames=0;
-    context.clearRect=function(...args){frames++;return clear.apply(this,args);};
+  await evaluate(`window.gateSample=canvas=>new Promise(resolve=>requestAnimationFrame(()=>{
+    const gl=canvas.dataset.renderer==='webgl' && canvas.getContext('webgl'), colors=[];
+    for(const [x,y] of [[.1,.85],[.1,.15],[.5,.5],[.9,.9],[.9,.1],[.62,.5]]){
+      if(gl){const p=new Uint8Array(4);gl.readPixels(Math.floor(canvas.width*x),Math.floor(canvas.height*y),1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);colors.push(...p);}
+      else colors.push(...canvas.getContext('2d').getImageData(Math.floor(canvas.width*x),Math.floor(canvas.height*y),1,1).data);
+    }
+    resolve(colors);
+  }));`);
+  await test('GLSL actually compiles and renders nonblank sky, solid door and reflective water', `(async () => {
+    const fx=document.querySelector('.agy-anime-gate3d');if(fx.dataset.renderer!=='webgl')throw Error('Shader did not initialize: '+fx.dataset.renderer);
+    const gl=fx.getContext('webgl'), pixels=await gateSample(fx), colors=[];
+    for(let i=0;i<pixels.length;i+=4){if(pixels[i+3]!==255 || pixels.slice(i,i+3).every(n=>n===0))return false;colors.push(pixels.slice(i,i+3).join(','));}
+    // The inward-swinging blue leaf must still occlude the purple remote world;
+    // treating the aperture as a nearer opaque card sliced away the right panel.
+    const leafOccludesPortal=pixels[21]>pixels[20]+5;
+    return leafOccludesPortal && new Set(colors).size>=4 && gl.getError()===gl.NO_ERROR && fx.width*fx.height<910000;
+  })()`);
+  await test('real-time sky, water and parallax change with a bounded 60Hz draw cadence', `(async () => {
+    const fx=document.querySelector('.agy-anime-gate3d'),gl=fx.getContext('webgl'),draw=gl.drawArrays;let frames=0;
+    gl.drawArrays=function(mode,...args){if(mode===gl.TRIANGLES)frames++;return draw.call(this,mode,...args);};
     try {
-      const before=fx.toDataURL(), start=performance.now();await new Promise(resolve=>setTimeout(resolve,650));
-      const fps=frames*1000/(performance.now()-start), pixels=context.getImageData(0,0,fx.width,fx.height).data;
-      let visible=0,transparent=0;
-      for(let i=3;i<pixels.length;i+=4){if(pixels[i])visible++;else transparent++;}
-      return fx.width>innerWidth && fx.width*fx.height<=2900000 && getComputedStyle(fx).pointerEvents==='none' &&
-        visible>100 && transparent>100 && fx.toDataURL()!==before && fps>5 && fps<66;
-    } finally {context.clearRect=clear;}
+      const before=await gateSample(fx),start=performance.now();await new Promise(resolve=>setTimeout(resolve,750));
+      const after=await gateSample(fx),fps=frames*1000/(performance.now()-start);
+      console.log('GATE_SOFTWARE_FPS '+fps.toFixed(1));
+      return JSON.stringify(before)!==JSON.stringify(after) && frames>0 && fps<66;
+    } finally {gl.drawArrays=draw;}
   })()`);
   await command('Emulation.setDeviceMetricsOverride', {width:360,height:800,deviceScaleFactor:2,mobile:false});
   await settle();
-  await test('built-in FX resizes its backing buffer with the viewport and DPR', `(() => {
-    const fx=document.querySelector('.agy-anime-open-fx'), rect=fx.getBoundingClientRect();
-    return fx.width===720 && fx.height===1600 && rect.width===360 && rect.height===800;
+  await test('3D canvas resizes with viewport and DPR inside the GPU pixel budget', `(() => {
+    const fx=document.querySelector('.agy-anime-gate3d'), rect=fx.getBoundingClientRect();
+    return fx.width>0 && fx.width<720 && fx.height>0 && fx.width*fx.height<910000 && rect.width===360 && rect.height===800;
   })()`);
-  await command('Emulation.setDeviceMetricsOverride', {width:412,height:880,deviceScaleFactor:3,mobile:false});
+  // Integration timing runs at a smaller backing resolution on a CPU rasterizer;
+  // the preceding full-resolution test already exercises the production pixel cap.
+  await command('Emulation.setDeviceMetricsOverride', {width:412,height:880,deviceScaleFactor:0.65,mobile:false});
   await settle();
-  await test('first tap bursts from the door then zooms and blooms into the app in 680ms', `(async () => {
-    const overlay=document.querySelector('#agy-anime-open-animation'), art=overlay.querySelector('img'), fx=overlay.querySelector('canvas');
+  await test('tap rotates the solid door and dollies the camera before a 950ms bloom dissolve', `(async () => {
+    const overlay=document.querySelector('#agy-anime-open-animation'), fx=overlay.querySelector('canvas'),gl=fx.getContext('webgl');
+    let open=0,travel=0;
+    const draw=gl.drawArrays;gl.drawArrays=function(mode,...args){if(mode===gl.TRIANGLES){const p=gl.getParameter(gl.CURRENT_PROGRAM);
+      open=Math.max(open,gl.getUniform(p,gl.getUniformLocation(p,'uOpen')));travel=Math.max(travel,gl.getUniform(p,gl.getUniformLocation(p,'uTravel')));}
+      return draw.call(this,mode,...args);};
     const start=performance.now();overlay.click();
     const entering=overlay.dataset.phase==='entering' && overlay.querySelector('.agy-anime-open-hint').hidden &&
-      overlay.classList.contains('is-zooming') && art.style.transform==='scale(1.42)' &&
-      overlay.style.transitionDuration==='680ms' && getComputedStyle(art).animationName==='none' &&
-      getComputedStyle(art).transformOrigin.split(' ').every((v,i)=>Math.abs(parseFloat(v)-[innerWidth*.5,innerHeight*.34][i])<1) &&
-      getComputedStyle(overlay.querySelector('.agy-anime-open-bloom')).animationDuration==='0.68s' &&
+      overlay.classList.contains('is-zooming') && !fx.style.transform &&
+      overlay.style.transitionDuration==='950ms' &&
+      getComputedStyle(overlay.querySelector('.agy-anime-open-bloom')).animationDuration==='0.95s' &&
+      getComputedStyle(overlay).opacity==='1' &&
       !document.querySelector('#root').inert && overlay.style.pointerEvents==='none';
-    await new Promise(resolve=>setTimeout(resolve,220));
-    const burst=fx.getContext('2d').getImageData(Math.floor(fx.width*.5),Math.floor(fx.height*.34),1,1).data[3]>5;
+    await new Promise(resolve=>setTimeout(resolve,400));
+    const moving=open>0.7 && travel>0.01;
+    gl.drawArrays=draw;
     await wallpaperUntil(()=>!overlay.isConnected);
-    return entering && burst && performance.now()-start>=640 && performance.now()-start<1200 && !art.getAttribute('src') && fx.width===1;
+    const elapsed=performance.now()-start;
+    if(!(entering && moving && elapsed>=900 && elapsed<5000 && fx.width===1 && gl.isContextLost()))throw Error(JSON.stringify({entering,moving,open,travel,elapsed,width:fx.width,lost:gl.isContextLost()}));
+    return true;
   })()`);
   if (process.env.ANIME_QA_DIR) {
     await evaluate(`(async () => {
@@ -198,21 +220,30 @@ async function test(name, expression) {
     fs.writeFileSync(path.join(process.env.ANIME_QA_DIR,'gate-enter.png'),Buffer.from(screenshot.data,'base64'));
     await evaluate(`wallpaperUntil(()=>!document.querySelector('#agy-anime-open-animation'))`);
   }
-  await test('built-in Skip and second tap dispose immediately, including before image load', `(async () => {
+  await test('built-in Skip and second tap dispose immediately, including before the first RAF', `(async () => {
     for(const mode of ['skip-loading','second-tap','skip-entering']) {
       const pending=AgyAnimeWallpaper.playOpenAnimation(), overlay=document.querySelector('#agy-anime-open-animation');
       if(mode!=='skip-loading'){await pending;overlay.click();}
       if(mode==='second-tap')overlay.click();else overlay.querySelector('button').click();
-      if(overlay.isConnected || document.querySelector('#root').inert || overlay.querySelector('img').getAttribute('src'))return false;
+      if(overlay.isConnected || document.querySelector('#root').inert || overlay.querySelector('canvas').width!==1)return false;
       await pending;
     }
     return true;
   })()`);
-  await test('a tap before the portrait decodes cannot delay entry or remount the gate', `(async () => {
+  await test('a tap before the first frame cannot delay entry or remount the gate', `(async () => {
     const start=performance.now(), pending=AgyAnimeWallpaper.playOpenAnimation(), overlay=document.querySelector('#agy-anime-open-animation');
     overlay.click();const entering=overlay.dataset.phase==='entering';
     await pending;await wallpaperUntil(()=>!overlay.isConnected);await new Promise(resolve=>setTimeout(resolve,80));
-    return entering && performance.now()-start<1200 && !document.querySelector('#agy-anime-open-animation') && !document.querySelector('#root').inert;
+    return entering && performance.now()-start<5000 && !document.querySelector('#agy-anime-open-animation') && !document.querySelector('#root').inert;
+  })()`);
+  await test('the 3D timeline completes even when the timer task is deferred', `(async () => {
+    await AgyAnimeWallpaper.playOpenAnimation();const overlay=document.querySelector('#agy-anime-open-animation'),timer=window.setTimeout;
+    try {
+      window.setTimeout=function(fn,delay,...args){return delay===950?0:timer.call(this,fn,delay,...args);};
+      overlay.click();window.setTimeout=timer;
+      await wallpaperUntil(()=>!overlay.isConnected,5000);
+      return !document.querySelector('#root').inert && overlay.querySelector('canvas').width===1;
+    } finally {window.setTimeout=timer;if(overlay.isConnected)overlay.querySelector('button').click();}
   })()`);
   await test('built-in RAF and buffers are released on unmount, hidden, pagehide, and destroy', `(async () => {
     const request=window.requestAnimationFrame,cancel=window.cancelAnimationFrame,pendingFrames=new Set();
@@ -247,29 +278,52 @@ async function test(name, expression) {
     const restored=root.inert;root.inert=false;
     return focused && entering && restored && !overlay.isConnected;
   })()`);
-  await test('built-in image errors still allow instant Skip without a decoder or input trap', `(async () => {
-    const pending=AgyAnimeWallpaper.playOpenAnimation(),overlay=document.querySelector('#agy-anime-open-animation');
-    overlay.querySelector('img').dispatchEvent(new Event('error'));await pending;overlay.querySelector('button').click();
-    return !overlay.isConnected && !document.querySelector('#root').inert;
+  await test('context loss switches to a projected Canvas2D scene and remains skippable', `(async () => {
+    await AgyAnimeWallpaper.playOpenAnimation();const overlay=document.querySelector('#agy-anime-open-animation'),old=overlay.querySelector('canvas');
+    old.getContext('webgl').getExtension('WEBGL_lose_context').loseContext();
+    await wallpaperUntil(()=>overlay.querySelector('canvas')!==old);
+    const fx=overlay.querySelector('canvas'),colors=await gateSample(fx);
+    const okay=fx.dataset.renderer==='canvas2d' && colors.some((n,i)=>i%4!==3 && n>20);
+    overlay.querySelector('button').click();
+    return okay && !overlay.isConnected && fx.width===1 && !document.querySelector('#root').inert;
+  })()`);
+  await test('WebGL-unavailable fallback animates 3D projection without requesting a poster', `(async () => {
+    const get=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(type,...args){return type==='webgl'?null:get.call(this,type,...args);};
+    try {
+      await AgyAnimeWallpaper.playOpenAnimation();const overlay=document.querySelector('#agy-anime-open-animation'),fx=overlay.querySelector('canvas');
+      const before=fx.toDataURL();await new Promise(resolve=>setTimeout(resolve,100));
+      const animated=fx.dataset.renderer==='canvas2d' && fx.toDataURL()!==before && !overlay.querySelector('img,video');
+      overlay.click();await wallpaperUntil(()=>!overlay.isConnected);
+      return animated && fx.width===1;
+    } finally {HTMLCanvasElement.prototype.getContext=get;}
   })()`);
   await command('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion',value:'reduce'}]});
-  await test('reduced-motion keeps the sharp portrait still and uses only an 80ms entry fade', `(async () => {
-    await AgyAnimeWallpaper.playOpenAnimation();const overlay=document.querySelector('#agy-anime-open-animation'),art=overlay.querySelector('img'),fx=overlay.querySelector('canvas');
-    await wallpaperUntil(()=>art.naturalWidth===1080);const before=fx.toDataURL();await new Promise(resolve=>setTimeout(resolve,100));
-    const still=fx.toDataURL()===before && getComputedStyle(art).animationName==='none';
+  await settle();
+  await test('reduced-motion keeps 3D still and uses only an 80ms entry fade', `(async () => {
+    await AgyAnimeWallpaper.playOpenAnimation();const overlay=document.querySelector('#agy-anime-open-animation'),fx=overlay.querySelector('canvas'),gl=fx.getContext('webgl');
+    // A pending resize/matchMedia notification may repaint once after the costly
+    // software driver initialization. A still scene must not keep scheduling RAF.
+    await new Promise(resolve=>setTimeout(resolve,150));
+    const draw=gl.drawArrays,request=window.requestAnimationFrame;let requests=0,animated=false;
+    window.requestAnimationFrame=function(...args){requests++;return request.apply(this,args);};
+    gl.drawArrays=function(...args){const p=gl.getParameter(gl.CURRENT_PROGRAM);if(gl.getUniform(p,gl.getUniformLocation(p,'uTime'))!==0)animated=true;return draw.apply(this,args);};
+    await new Promise(resolve=>setTimeout(resolve,100));const still=requests===0 && !animated;gl.drawArrays=draw;window.requestAnimationFrame=request;
     const start=performance.now();overlay.click();
-    const fade=overlay.style.transitionDuration==='80ms' && !overlay.classList.contains('is-zooming') && art.style.transform!=='scale(1.42)';
+    const fade=overlay.style.transitionDuration==='80ms' && !overlay.classList.contains('is-zooming');
     await wallpaperUntil(()=>!overlay.isConnected);
-    return still && fade && performance.now()-start<400 && !document.querySelector('#root').inert;
+    if(!(still && fade && performance.now()-start<1500 && !document.querySelector('#root').inert))throw Error(JSON.stringify({still,fade,requests,animated,elapsed:performance.now()-start,inert:document.querySelector('#root').inert}));
+    return true;
   })()`);
   await command('Emulation.setEmulatedMedia', {features:[]});
-  await test('the built-in gate also honors timed opt-out without depending on image events', `(async () => {
+  await settle();
+  await test('the built-in gate also honors timed opt-out without depending on asset events', `(async () => {
     AgyAnimeWallpaper.setOptions({openAnimTapToEnter:false,openAnimDurationMs:1500});
     const start=performance.now();await AgyAnimeWallpaper.playOpenAnimation();const overlay=document.querySelector('#agy-anime-open-animation');
     const timed=overlay.dataset.phase==='playing' && !overlay.querySelector('.agy-anime-open-hint');
     await wallpaperUntil(()=>!overlay.isConnected,3000);
     AgyAnimeWallpaper.setOptions({openAnimTapToEnter:true});
-    return timed && performance.now()-start>=2100 && performance.now()-start<2900 && !document.querySelector('#root').inert;
+    return timed && performance.now()-start>=2400 && performance.now()-start<6500 && !document.querySelector('#root').inert;
   })()`);
   await test('Studio selects the built-in door and Preview independently of the wallpaper and enable toggle', `(async () => {
     AgyAnimeWallpaper.setOptions({openAnimEnabled:false,openAnimSource:'none'});AgyAnimeWallpaper.openPanel();
@@ -278,9 +332,8 @@ async function test(name, expression) {
     builtin.click();
     const chosen=AgyAnimeWallpaper.getSettings(), selected=builtin.getAttribute('aria-pressed')==='true' && !preview.disabled;
     preview.focus();preview.click();
-    await wallpaperUntil(()=>!!document.querySelector('#agy-anime-open-animation img'));
+    await wallpaperUntil(()=>!!document.querySelector('#agy-anime-open-animation canvas'));
     const overlay=document.querySelector('#agy-anime-open-animation');
-    await wallpaperUntil(()=>overlay.querySelector('img').naturalWidth>0);
     overlay.querySelector('button').click();
     const restored=document.activeElement===preview;
     AgyAnimeWallpaper.closePanel();
@@ -298,6 +351,8 @@ async function test(name, expression) {
   await test('opening preview with no video is a harmless no-op', `(async () => {
     return await AgyAnimeWallpaper.playOpenAnimation()===false && !document.querySelector('#agy-anime-open-animation');
   })()`);
+  await command('Emulation.setDeviceMetricsOverride', {width:412,height:880,deviceScaleFactor:3,mobile:false});
+  await settle();
   await test('preset enables wallpaper and paints a bounded high-DPR canvas', `(() => {
     AgyAnimeWallpaper.setPreset('sakura_night');
     const c = document.querySelector('#agy-anime-canvas');
@@ -564,8 +619,9 @@ async function test(name, expression) {
     return AgyAnimeWallpaper.getSettings().source === 'preset' && AgyAnimeWallpaper.getSettings().preset === 'cyber_tokyo';
   })()`);
   await test('real local WebM plays muted and obeys animation speed', `(async () => {
+    AgyAnimeWallpaper.setEnabled(false);
     const canvas = document.createElement('canvas'); canvas.width=32; canvas.height=32;
-    canvas.getContext('2d').fillRect(0,0,32,32);
+    canvas.getContext('2d',{willReadFrequently:true}).fillRect(0,0,32,32);
     const stream = canvas.captureStream(10), chunks=[];
     const recorder = new MediaRecorder(stream,{mimeType:'video/webm'});
     const recorded = new Promise(resolve => { recorder.ondataavailable=e=>chunks.push(e.data); recorder.onstop=resolve; });
@@ -654,9 +710,8 @@ async function test(name, expression) {
     document.querySelector('#agy-anime-open-builtin').click();
     const builtin=AgyAnimeWallpaper.getSettings(), hidden=document.querySelector('#agy-anime-enter-slot').hidden;
     await AgyAnimeWallpaper.playOpenAnimation();
-    const overlay=document.querySelector('#agy-anime-open-animation'), art=overlay.querySelector('img');
-    await wallpaperUntil(()=>art.naturalWidth===1080);
-    const single=!overlay.querySelector('video') && !!overlay.querySelector('canvas') && art.src.endsWith('/assets/suzume_gate.png');
+    const overlay=document.querySelector('#agy-anime-open-animation');
+    const single=!overlay.querySelector('video,img') && overlay.querySelector('.agy-anime-gate3d').dataset.renderer==='webgl';
     overlay.querySelector('button').click();
     AgyAnimeWallpaper.setOptions({openAnimSource:'file'});
     const visible=!document.querySelector('#agy-anime-enter-slot').hidden;AgyAnimeWallpaper.closePanel();
@@ -921,7 +976,7 @@ async function test(name, expression) {
   })()`);
   await command('Emulation.setEmulatedMedia', { features: [{ name:'prefers-reduced-motion', value:'reduce' }] });
   await settle();
-  await test('reduced-motion paints a still frame without a RAF loop', `!AgyAnimeWallpaper.probe().running && AgyAnimeWallpaper.probe().reducedMotion`);
+  await test('reduced-motion paints a still frame without a RAF loop', `wallpaperUntil(()=>!AgyAnimeWallpaper.probe().running && AgyAnimeWallpaper.probe().reducedMotion)`);
   await command('Emulation.setEmulatedMedia', { features: [] });
   await test('toggle off restores app surfaces and stops all rendering', `(() => {
     AgyAnimeWallpaper.setEnabled(false);

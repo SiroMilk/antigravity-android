@@ -62,6 +62,7 @@ src/patches/anime_wallpaper/config.js
 src/patches/anime_wallpaper/scenes.js
 src/patches/anime_wallpaper/media.js
 src/patches/anime_wallpaper/ui.js
+src/patches/anime_wallpaper/gate3d.js
 src/patches/anime_wallpaper/install.js
 src/patches/anime_wallpaper/public-api.js
 

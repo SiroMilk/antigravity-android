@@ -74,7 +74,7 @@ function buildPanel() {
         '<fieldset class="agy-anime-fieldset"><legend>Open Animation</legend>' +
           '<label class="agy-anime-toggle"><span>Open Animation<small>A muted opening scene, once per launch. Skip any time.</small></span><input id="agy-anime-open-enabled" type="checkbox" role="switch"></label>' +
           '<label class="agy-anime-toggle"><span>Tap to Enter<small>Genshin / Suzume style. Loop until you tap.</small></span><input id="agy-anime-open-tap" type="checkbox" role="switch"></label>' +
-          '<button type="button" class="agy-anime-import" id="agy-anime-open-builtin" aria-pressed="false">Built-in Suzume Door</button>' +
+          '<button type="button" class="agy-anime-import" id="agy-anime-open-builtin" aria-pressed="false">Ever-After 3D Gate</button>' +
           '<p class="agy-anime-hint">Default · ready offline. Tap to open the door, or choose your own videos below.</p>' +
           '<div class="agy-anime-open-slot" role="group" aria-labelledby="agy-anime-idle-label">' +
             '<h3 id="agy-anime-idle-label" class="agy-anime-slot-title">Idle Video</h3>' +
@@ -219,7 +219,7 @@ function syncPanel() {
   state.panel.querySelector('#agy-anime-open-builtin').setAttribute('aria-pressed', settings.openAnimSource === 'builtin' ? 'true' : 'false');
   state.panel.querySelector('#agy-anime-enter-slot').hidden = settings.openAnimSource === 'builtin';
   state.panel.querySelector('#agy-anime-open-preview').disabled = settings.openAnimSource === 'none';
-  state.panel.querySelector('#agy-anime-open-source').textContent = settings.openAnimSource === 'builtin' ? 'Built-in Suzume Door · idle 16.5–20s, opening 20–24.5s.' :
+  state.panel.querySelector('#agy-anime-open-source').textContent = settings.openAnimSource === 'builtin' ? 'Ever-After 3D · real-time sky, reflective water and a hinged door. Tap to enter.' :
     (settings.openAnimSource === 'file' ? 'Idle video saved on this device.' : (settings.openAnimSource === 'url' ? 'Idle video URL selected.' : 'No idle video selected.'));
   var openUrlInput = state.panel.querySelector('#agy-anime-open-url');
   if (doc.activeElement !== openUrlInput) openUrlInput.value = settings.openAnimUrl;
