@@ -6,11 +6,12 @@ function playOpenAnimation() {
   cancelOpenAnimation();
   if (state.destroyed || !doc.body || doc.hidden || state.suspended || settings.openAnimSource === 'none') return Promise.resolve(false);
   var source = settings.openAnimSource, url = settings.openAnimUrl, gated = settings.openAnimTapToEnter;
+  var builtin = source === 'builtin';
   var enterSource = settings.openAnimEnterSource, enterUrl = settings.openAnimEnterUrl;
   return new Promise(function (resolve) {
     var overlay, video, enterVideo, skip, hint, timer, loadTimer, fadeTimer, closed = false, fading = false;
     var phase = gated ? 'idle' : 'playing', unavailable = false, enterReady = false, enterFailed = false;
-    var objectUrls = [], disposers = [];
+    var objectUrls = [], disposers = [], builtinController;
     var returnFocus = doc.activeElement;
     var root = doc.getElementById('root'), rootWasInert = root && root.inert;
     var record = { dispose: dispose };
@@ -27,6 +28,7 @@ function playOpenAnimation() {
       if (closed) return;
       closed = true;
       window.clearTimeout(timer); window.clearTimeout(loadTimer); window.clearTimeout(fadeTimer);
+      if (builtinController) builtinController.abort();
       disposers.splice(0).forEach(function (remove) { remove(); });
       [video, enterVideo].forEach(function (element) {
         if (!element) return;
@@ -45,6 +47,7 @@ function playOpenAnimation() {
     function dismiss(zoom) {
       if (closed || fading) return;
       fading = true; phase = 'fading'; overlay.dataset.phase = phase;
+      if (builtin) video.pause();
       window.clearTimeout(timer); window.clearTimeout(loadTimer);
       var duration = state.reducedMotion ? 80 : (zoom === true ? 560 : 380);
       if (hint) hint.hidden = true;
@@ -63,6 +66,7 @@ function playOpenAnimation() {
         if (phase === 'entering') dismiss();
         return;
       }
+      if (builtin && phase === 'entering') { dismiss(true); return; }
       if (gated && phase !== 'idle') return;
       setStatus('Opening video could not play. Tap anywhere or Skip to enter.', true);
       unavailable = true; window.clearTimeout(loadTimer);
@@ -74,7 +78,7 @@ function playOpenAnimation() {
       try {
         var playing = element.play();
         if (playing && typeof playing.then === 'function') playing.then(function () {
-          if (closed || fading || (element === video && phase === 'entering')) element.pause();
+          if (closed || fading || (element === video && enterVideo && phase === 'entering')) element.pause();
         }).catch(function () { failed(element); });
       } catch (error) { failed(element); }
     }
@@ -85,7 +89,18 @@ function playOpenAnimation() {
     }
     function enter() {
       if (closed || fading) return;
-      if (!gated || phase === 'entering' || unavailable || video.readyState < 2) { dismiss(); return; }
+      if (phase === 'entering') { dispose(); return; }
+      if (!gated || unavailable) { dismiss(); return; }
+      if (builtin) {
+        phase = 'entering'; overlay.dataset.phase = phase; hint.hidden = true;
+        window.clearTimeout(loadTimer);
+        // One decoder keeps the adjacent cuts seamless. Never extend this
+        // wall-clock bound on progress: a stalled opening must still finish.
+        timer = window.setTimeout(function () { dismiss(true); }, 4500);
+        if (video.readyState >= 1) seekBuiltin(20.0);
+        return;
+      }
+      if (video.readyState < 2) { dismiss(); return; }
       if (enterSource === 'none' || enterFailed) { dismiss(true); return; }
       phase = 'entering'; overlay.dataset.phase = phase; hint.hidden = true;
       window.clearTimeout(loadTimer); enteringDeadline();
@@ -93,29 +108,39 @@ function playOpenAnimation() {
     }
     function clicked(event) {
       event.preventDefault(); event.stopPropagation();
-      if (event.target === skip || skip.contains(event.target)) dismiss();
+      if (event.target === skip || skip.contains(event.target)) dispose();
       else enter();
     }
     function keydown(event) {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss(); }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dispose(); }
       else if (event.key === 'Tab') { event.preventDefault(); skip.focus(); }
       else if ((event.key === 'Enter' || event.key === ' ') && event.target !== skip) {
         event.preventDefault(); event.stopPropagation(); enter();
       }
     }
+    function seekBuiltin(time) {
+      if (closed || fading) return;
+      try { video.currentTime = time; play(video); }
+      catch (error) { failed(video); }
+    }
     function createVideo(isEnter) {
       var element = doc.createElement('video');
       element.className = 'agy-anime-open-video' + (isEnter ? ' agy-anime-enter-video' : '');
-      element.autoplay = !isEnter; element.loop = !isEnter && gated;
+      element.autoplay = !isEnter && !builtin; element.loop = !isEnter && gated && !builtin;
       element.muted = true; element.defaultMuted = true; element.playsInline = true;
       element.preload = 'auto'; element.disablePictureInPicture = true;
       ['muted', 'playsinline', 'disableRemotePlayback'].forEach(function (name) { element.setAttribute(name, ''); });
-      if (!isEnter) element.setAttribute('autoplay', '');
+      if (element.autoplay) element.setAttribute('autoplay', '');
       element.setAttribute('aria-hidden', 'true'); element.setAttribute('referrerpolicy', 'no-referrer');
       element.style.cssText = 'position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;pointer-events:none;';
       if (isEnter) element.style.opacity = '0';
       on(element, 'error', function () { failed(element); });
-      on(element, 'ended', function () { if (!gated || (isEnter && phase === 'entering')) dismiss(); });
+      on(element, 'ended', function () {
+        if (builtin) {
+          if (gated && phase === 'idle') seekBuiltin(16.5);
+          else dismiss(true);
+        } else if (!gated || (isEnter && phase === 'entering')) dismiss();
+      });
       on(element, 'playing', function () {
         if (closed || fading) return;
         if (isEnter && phase === 'entering') {
@@ -123,13 +148,31 @@ function playOpenAnimation() {
         } else if (!isEnter) window.clearTimeout(loadTimer);
       });
       if (isEnter) on(element, 'timeupdate', function () { if (phase === 'entering' && !fading) enteringDeadline(); });
+      if (builtin) {
+        on(element, 'loadedmetadata', function () { seekBuiltin(gated && phase === 'idle' ? 16.5 : 20.0); });
+        on(element, 'timeupdate', function () {
+          if (closed || fading) return;
+          if (gated && phase === 'idle') {
+            if (element.currentTime >= 20.0) seekBuiltin(16.5);
+          } else if (element.currentTime >= 24.5) { element.pause(); dismiss(true); }
+        });
+      }
       overlay.appendChild(element); return element;
     }
     function prepare(element, selectedSource, selectedUrl, slot) {
-      var media = selectedSource === 'file' ? readOpenAnimationFile(slot) : Promise.resolve(null);
+      var media;
+      if (selectedSource === 'builtin') {
+        // LocalAssetServer returns complete 200 responses without byte ranges.
+        // A local Blob makes seeking reliable there as well as on HTTP servers.
+        builtinController = window.AbortController ? new window.AbortController() : null;
+        media = window.fetch('./assets/suzume_door.mp4', builtinController ? { signal: builtinController.signal } : {}).then(function (response) {
+          if (!response.ok) throw new Error('Built-in opening video could not load.');
+          return response.blob();
+        });
+      } else media = selectedSource === 'file' ? readOpenAnimationFile(slot) : Promise.resolve(null);
       return media.then(function (blob) {
         if (closed || fading || state.destroyed) return false;
-        if (selectedSource === 'file') { selectedUrl = URL.createObjectURL(blob); objectUrls.push(selectedUrl); }
+        if (selectedSource === 'builtin' || selectedSource === 'file') { selectedUrl = URL.createObjectURL(blob); objectUrls.push(selectedUrl); }
         else selectedUrl = validateMediaUrl(selectedUrl);
         element.src = selectedUrl;
         return true;
@@ -142,7 +185,7 @@ function playOpenAnimation() {
     // Controls mount before storage/network work: even an unresolved read is skippable.
     overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483645;overflow:hidden;background:#080b13;opacity:1;transition:opacity 380ms ease;';
     video = createVideo(false);
-    if (gated && enterSource !== 'none') enterVideo = createVideo(true);
+    if (gated && !builtin && enterSource !== 'none') enterVideo = createVideo(true);
     var bloom = doc.createElement('div'); bloom.className = 'agy-anime-open-bloom'; bloom.setAttribute('aria-hidden', 'true');
     overlay.appendChild(bloom);
     if (gated) {
@@ -155,11 +198,14 @@ function playOpenAnimation() {
     doc.body.appendChild(overlay);
     if (root && 'inert' in root) root.inert = true;
     overlay.focus({ preventScroll: true });
-    if (!gated) timer = window.setTimeout(function () { dismiss(); }, settings.openAnimDurationMs);
+    if (!gated) timer = window.setTimeout(function () { dismiss(builtin); }, builtin ? 4500 : settings.openAnimDurationMs);
     else loadTimer = window.setTimeout(function () { failed(video); }, 6000);
     prepare(video, source, url, 'idle').then(function (ready) {
       if (!ready) return;
-      play(video); resolve(true);
+      // Built-in playback waits for metadata so no trailer frames before the
+      // door scene can flash. Early taps are honored by the metadata handler.
+      if (!builtin) play(video);
+      resolve(true);
     }).catch(function () { failed(video); });
     if (enterVideo) prepare(enterVideo, enterSource, enterUrl, 'enter').then(function (ready) {
       if (!ready) return;

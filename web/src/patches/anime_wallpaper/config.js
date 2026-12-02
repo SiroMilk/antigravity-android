@@ -18,8 +18,8 @@ var DEFAULTS = {
   enabled: false, preset: 'sakura_night', source: 'preset',
   opacity: 0.9, dim: 0.28, blur: 0, speed: 1,
   glass: true, showFab: false, floatingButton: false, buttonPosition: null, media: null,
-  openAnimEnabled: false, openAnimTapToEnter: true,
-  openAnimSource: 'none', openAnimUrl: '', openAnimEnterSource: 'none', openAnimEnterUrl: '', openAnimDurationMs: 3800
+  openAnimEnabled: true, openAnimTapToEnter: true,
+  openAnimSource: 'builtin', openAnimUrl: '', openAnimEnterSource: 'none', openAnimEnterUrl: '', openAnimDurationMs: 3800
 };
 
 function isPreset(id) {
@@ -41,7 +41,8 @@ function sanitizeSettings(input) {
   result.floatingButton = result.showFab;
   result.openAnimDurationMs = numberOption(s.openAnimDurationMs, 3800, 1500, 8000);
   ['openAnim', 'openAnimEnter'].forEach(function (prefix) {
-    if (s[prefix + 'Source'] === 'file' || s[prefix + 'Source'] === 'url') result[prefix + 'Source'] = s[prefix + 'Source'];
+    var source = s[prefix + 'Source'];
+    if (source === 'none' || source === 'file' || source === 'url' || (prefix === 'openAnim' && source === 'builtin')) result[prefix + 'Source'] = source;
     if (typeof s[prefix + 'Url'] === 'string' && s[prefix + 'Url'].trim()) {
       try { result[prefix + 'Url'] = validateMediaUrl(s[prefix + 'Url']); } catch (e) { /* Do not persist unsafe URLs. */ }
     }
