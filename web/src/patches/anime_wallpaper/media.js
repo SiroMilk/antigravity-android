@@ -1,7 +1,8 @@
 /** Local Blob persistence and native image/video playback. Never persist ObjectURLs. */
 var mediaWrites = Promise.resolve();
-var openAnimWrites = Promise.resolve();
+var openAnimWrites = { idle: Promise.resolve(), enter: Promise.resolve() };
 var OPEN_ANIM_KEY = 'open-animation';
+var OPEN_ANIM_ENTER_KEY = 'open-animation-enter';
 
 function validateMediaUrl(value) {
   if (typeof value !== 'string' || !value.trim() || value.length > 4096) throw new Error('Enter a direct image or video URL (http or https).');
@@ -350,8 +351,14 @@ function clearSavedMedia() {
   });
 }
 
-/** Opening clips never share the wallpaper's 'active' key or selection token. */
-function setOpenAnimationFile(file) {
+/** Each opening slot has its own write queue/token, separate from wallpaper. */
+function openAnimationSlot(slot) {
+  var enter = slot === 'enter';
+  return { name: enter ? 'enter' : 'idle', key: enter ? OPEN_ANIM_ENTER_KEY : OPEN_ANIM_KEY,
+    prefix: enter ? 'openAnimEnter' : 'openAnim', token: enter ? 'openAnimEnterSelection' : 'openAnimSelection',
+    label: enter ? 'Door open video' : 'Idle video' };
+}
+function setOpenAnimationFile(file, slot) {
   if (state.destroyed) return Promise.reject(abortError());
   try {
     if (!(file instanceof Blob) || !file.size) throw new Error('Choose a non-empty MP4 or WebM video.');
@@ -359,30 +366,32 @@ function setOpenAnimationFile(file) {
     if (mediaKind(file.name || '', file.type) !== 'video') throw new Error('Open Animation needs an MP4 or WebM video.');
   } catch (error) { return Promise.reject(error); }
   cancelOpenAnimation();
-  var token = ++state.openAnimSelection;
-  var operation = openAnimWrites.catch(function () {}).then(function () {
-    if (state.destroyed || token !== state.openAnimSelection) throw abortError();
-    return mediaDBAction('put', { blob: file, name: (file.name || 'Opening video').slice(0, 180), kind: 'video', type: file.type }, OPEN_ANIM_KEY);
+  var target = openAnimationSlot(slot), token = ++state[target.token];
+  var operation = openAnimWrites[target.name].catch(function () {}).then(function () {
+    if (state.destroyed || token !== state[target.token]) throw abortError();
+    return mediaDBAction('put', { blob: file, name: (file.name || target.label).slice(0, 180), kind: 'video', type: file.type }, target.key);
   });
-  openAnimWrites = operation;
+  openAnimWrites[target.name] = operation;
   return operation.then(function () {
-    if (state.destroyed || token !== state.openAnimSelection) throw abortError();
-    settings.openAnimSource = 'file'; settings.openAnimUrl = '';
-    setStatus('Opening video saved on this device. Preview it, or enable it for the next launch.');
+    if (state.destroyed || token !== state[target.token]) throw abortError();
+    settings[target.prefix + 'Source'] = 'file'; settings[target.prefix + 'Url'] = '';
+    setStatus(target.label + ' saved on this device. Preview it, or enable it for the next launch.');
     announceChange(true); return copySettings(settings);
   });
 }
-function setOpenAnimationUrl(value) {
+function setOpenAnimationUrl(value, slot) {
   if (state.destroyed) return Promise.reject(abortError());
   var url;
   try { url = validateMediaUrl(value); } catch (error) { return Promise.reject(error); }
-  cancelOpenAnimation(); state.openAnimSelection++;
-  settings.openAnimSource = 'url'; settings.openAnimUrl = url;
-  setStatus('Opening video URL saved. Direct MP4 and WebM links work best.');
+  var target = openAnimationSlot(slot);
+  cancelOpenAnimation(); state[target.token]++;
+  settings[target.prefix + 'Source'] = 'url'; settings[target.prefix + 'Url'] = url;
+  setStatus(target.label + ' URL saved. Direct MP4 and WebM links work best.');
   announceChange(true); return Promise.resolve(copySettings(settings));
 }
-function readOpenAnimationFile() {
-  return openAnimWrites.catch(function () {}).then(function () { return mediaDBAction('get', null, OPEN_ANIM_KEY); }).then(function (saved) {
+function readOpenAnimationFile(slot) {
+  var target = openAnimationSlot(slot);
+  return openAnimWrites[target.name].catch(function () {}).then(function () { return mediaDBAction('get', null, target.key); }).then(function (saved) {
     if (!saved || !(saved.blob instanceof Blob) || !saved.blob.size) throw new Error('Saved opening video is missing. Choose the file again.');
     if (mediaKind(saved.name || '', saved.blob.type) !== 'video') throw new Error('Saved opening media is not an MP4 or WebM video.');
     return saved.blob;

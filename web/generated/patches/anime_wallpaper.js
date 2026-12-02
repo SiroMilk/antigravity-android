@@ -19,7 +19,8 @@ var DEFAULTS = {
   enabled: false, preset: 'sakura_night', source: 'preset',
   opacity: 0.9, dim: 0.28, blur: 0, speed: 1,
   glass: true, showFab: false, floatingButton: false, buttonPosition: null, media: null,
-  openAnimEnabled: false, openAnimSource: 'none', openAnimUrl: '', openAnimDurationMs: 3800
+  openAnimEnabled: false, openAnimTapToEnter: true,
+  openAnimSource: 'none', openAnimUrl: '', openAnimEnterSource: 'none', openAnimEnterUrl: '', openAnimDurationMs: 3800
 };
 
 function isPreset(id) {
@@ -33,18 +34,20 @@ function copySettings(value) { return JSON.parse(JSON.stringify(value)); }
 function sanitizeSettings(input) {
   var s = input && typeof input === 'object' ? input : {};
   var result = copySettings(DEFAULTS);
-  ['enabled', 'glass', 'openAnimEnabled'].forEach(function (key) {
+  ['enabled', 'glass', 'openAnimEnabled', 'openAnimTapToEnter'].forEach(function (key) {
     if (typeof s[key] === 'boolean') result[key] = s[key];
   });
   // Keep the original public option as an alias for existing integrations.
   result.showFab = typeof s.showFab === 'boolean' ? s.showFab : (typeof s.floatingButton === 'boolean' ? s.floatingButton : false);
   result.floatingButton = result.showFab;
   result.openAnimDurationMs = numberOption(s.openAnimDurationMs, 3800, 1500, 8000);
-  if (s.openAnimSource === 'file' || s.openAnimSource === 'url') result.openAnimSource = s.openAnimSource;
-  if (typeof s.openAnimUrl === 'string' && s.openAnimUrl.trim()) {
-    try { result.openAnimUrl = validateMediaUrl(s.openAnimUrl); } catch (e) { /* Do not persist unsafe URLs. */ }
-  }
-  if (result.openAnimSource === 'url' && !result.openAnimUrl) result.openAnimSource = 'none';
+  ['openAnim', 'openAnimEnter'].forEach(function (prefix) {
+    if (s[prefix + 'Source'] === 'file' || s[prefix + 'Source'] === 'url') result[prefix + 'Source'] = s[prefix + 'Source'];
+    if (typeof s[prefix + 'Url'] === 'string' && s[prefix + 'Url'].trim()) {
+      try { result[prefix + 'Url'] = validateMediaUrl(s[prefix + 'Url']); } catch (e) { /* Do not persist unsafe URLs. */ }
+    }
+    if (result[prefix + 'Source'] === 'url' && !result[prefix + 'Url']) result[prefix + 'Source'] = 'none';
+  });
   if (isPreset(s.preset)) result.preset = s.preset;
   result.opacity = numberOption(s.opacity, result.opacity, 0.1, 1);
   result.dim = numberOption(s.dim, result.dim, 0, 0.85);
@@ -93,7 +96,7 @@ var state = {
   panel: null, panelOpen: false, fab: null, returnFocus: null,
   appRoot: null, rootWasInert: false, status: '', statusError: false,
   playbackBlocked: false, db: null, dbPromise: null, suppressClick: false,
-  openAnimation: null, openAnimSelection: 0
+  openAnimation: null, openAnimSelection: 0, openAnimEnterSelection: 0
 };
 
 function listen(target, type, handler, options) {
@@ -404,8 +407,9 @@ function createScene(id, width, height, dpr, quality) {
 
 /** Local Blob persistence and native image/video playback. Never persist ObjectURLs. */
 var mediaWrites = Promise.resolve();
-var openAnimWrites = Promise.resolve();
+var openAnimWrites = { idle: Promise.resolve(), enter: Promise.resolve() };
 var OPEN_ANIM_KEY = 'open-animation';
+var OPEN_ANIM_ENTER_KEY = 'open-animation-enter';
 
 function validateMediaUrl(value) {
   if (typeof value !== 'string' || !value.trim() || value.length > 4096) throw new Error('Enter a direct image or video URL (http or https).');
@@ -754,8 +758,14 @@ function clearSavedMedia() {
   });
 }
 
-/** Opening clips never share the wallpaper's 'active' key or selection token. */
-function setOpenAnimationFile(file) {
+/** Each opening slot has its own write queue/token, separate from wallpaper. */
+function openAnimationSlot(slot) {
+  var enter = slot === 'enter';
+  return { name: enter ? 'enter' : 'idle', key: enter ? OPEN_ANIM_ENTER_KEY : OPEN_ANIM_KEY,
+    prefix: enter ? 'openAnimEnter' : 'openAnim', token: enter ? 'openAnimEnterSelection' : 'openAnimSelection',
+    label: enter ? 'Door open video' : 'Idle video' };
+}
+function setOpenAnimationFile(file, slot) {
   if (state.destroyed) return Promise.reject(abortError());
   try {
     if (!(file instanceof Blob) || !file.size) throw new Error('Choose a non-empty MP4 or WebM video.');
@@ -763,30 +773,32 @@ function setOpenAnimationFile(file) {
     if (mediaKind(file.name || '', file.type) !== 'video') throw new Error('Open Animation needs an MP4 or WebM video.');
   } catch (error) { return Promise.reject(error); }
   cancelOpenAnimation();
-  var token = ++state.openAnimSelection;
-  var operation = openAnimWrites.catch(function () {}).then(function () {
-    if (state.destroyed || token !== state.openAnimSelection) throw abortError();
-    return mediaDBAction('put', { blob: file, name: (file.name || 'Opening video').slice(0, 180), kind: 'video', type: file.type }, OPEN_ANIM_KEY);
+  var target = openAnimationSlot(slot), token = ++state[target.token];
+  var operation = openAnimWrites[target.name].catch(function () {}).then(function () {
+    if (state.destroyed || token !== state[target.token]) throw abortError();
+    return mediaDBAction('put', { blob: file, name: (file.name || target.label).slice(0, 180), kind: 'video', type: file.type }, target.key);
   });
-  openAnimWrites = operation;
+  openAnimWrites[target.name] = operation;
   return operation.then(function () {
-    if (state.destroyed || token !== state.openAnimSelection) throw abortError();
-    settings.openAnimSource = 'file'; settings.openAnimUrl = '';
-    setStatus('Opening video saved on this device. Preview it, or enable it for the next launch.');
+    if (state.destroyed || token !== state[target.token]) throw abortError();
+    settings[target.prefix + 'Source'] = 'file'; settings[target.prefix + 'Url'] = '';
+    setStatus(target.label + ' saved on this device. Preview it, or enable it for the next launch.');
     announceChange(true); return copySettings(settings);
   });
 }
-function setOpenAnimationUrl(value) {
+function setOpenAnimationUrl(value, slot) {
   if (state.destroyed) return Promise.reject(abortError());
   var url;
   try { url = validateMediaUrl(value); } catch (error) { return Promise.reject(error); }
-  cancelOpenAnimation(); state.openAnimSelection++;
-  settings.openAnimSource = 'url'; settings.openAnimUrl = url;
-  setStatus('Opening video URL saved. Direct MP4 and WebM links work best.');
+  var target = openAnimationSlot(slot);
+  cancelOpenAnimation(); state[target.token]++;
+  settings[target.prefix + 'Source'] = 'url'; settings[target.prefix + 'Url'] = url;
+  setStatus(target.label + ' URL saved. Direct MP4 and WebM links work best.');
   announceChange(true); return Promise.resolve(copySettings(settings));
 }
-function readOpenAnimationFile() {
-  return openAnimWrites.catch(function () {}).then(function () { return mediaDBAction('get', null, OPEN_ANIM_KEY); }).then(function (saved) {
+function readOpenAnimationFile(slot) {
+  var target = openAnimationSlot(slot);
+  return openAnimWrites[target.name].catch(function () {}).then(function () { return mediaDBAction('get', null, target.key); }).then(function (saved) {
     if (!saved || !(saved.blob instanceof Blob) || !saved.blob.size) throw new Error('Saved opening video is missing. Choose the file again.');
     if (mediaKind(saved.name || '', saved.blob.type) !== 'video') throw new Error('Saved opening media is not an MP4 or WebM video.');
     return saved.blob;
@@ -809,7 +821,7 @@ function positionFloatingButton() {
 function createFloatingButton() {
   var button = doc.createElement('button');
   button.id = 'agy-anime-fab'; button.type = 'button'; button.className = 'agy-anime-fab';
-  button.textContent = '🌸'; button.title = 'Wibu Studio · drag to move';
+  button.textContent = '桜'; button.title = 'Wibu Studio · drag to move';
   button.setAttribute('aria-label', 'Open Wibu Studio wallpaper settings');
   button.setAttribute('aria-haspopup', 'dialog'); button.setAttribute('aria-controls', 'agy-anime-panel');
   doc.body.appendChild(button); state.fab = button; positionFloatingButton();
@@ -852,13 +864,13 @@ function buildPanel() {
   panel.innerHTML =
     '<button type="button" class="agy-anime-backdrop" data-action="close" aria-label="Close Wibu Studio" tabindex="-1"></button>' +
     '<section class="agy-anime-drawer">' +
-      '<header class="agy-anime-header"><div><h2 id="agy-anime-title">Wibu Studio <span aria-hidden="true">夜</span></h2><p>A little anime, behind your everyday.</p></div>' +
+      '<header class="agy-anime-header"><div><h2 id="agy-anime-title">Wibu Studio</h2><p>Wallpapers and opening videos.</p></div>' +
         '<button type="button" class="agy-anime-close" data-action="close" aria-label="Close Wibu Studio">×</button></header>' +
       '<div class="agy-anime-content">' +
         '<label class="agy-anime-toggle agy-anime-master"><span>Live wallpaper<small>Your workspace, a different atmosphere.</small></span><input id="agy-anime-enabled" type="checkbox" role="switch"></label>' +
         '<fieldset class="agy-anime-fieldset"><legend>Choose a world</legend><div id="agy-anime-presets" class="agy-anime-presets"></div></fieldset>' +
         '<fieldset class="agy-anime-fieldset"><legend>Your own anime</legend>' +
-          '<button type="button" class="agy-anime-import" id="agy-anime-choose">＋ Choose from device</button>' +
+          '<button type="button" class="agy-anime-import" id="agy-anime-choose">Choose from device</button>' +
           '<input id="agy-anime-file" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.mp4,.webm,image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm" hidden>' +
           '<p class="agy-anime-hint">PNG, JPG, WebP, GIF, MP4 or WebM · up to 100 MB.<br>Local files stay on this device, including after reload.</p>' +
           '<form id="agy-anime-url-form"><label class="agy-anime-label" for="agy-anime-url">Or use a direct media URL</label>' +
@@ -866,24 +878,38 @@ function buildPanel() {
             '<div class="agy-anime-url-row"><label class="agy-anime-sr-only" for="agy-anime-kind">URL media type</label><select id="agy-anime-kind"><option value="auto">Detect type</option><option value="image">Image / GIF</option><option value="video">Video</option></select><button class="agy-anime-apply" type="submit">Use URL</button></div></form>' +
           '<div class="agy-anime-current"><span id="agy-anime-media-name"></span><button type="button" id="agy-anime-clear">Remove saved media</button></div>' +
         '</fieldset>' +
-        '<fieldset class="agy-anime-fieldset"><legend>Open Animation (Video)</legend>' +
-          '<label class="agy-anime-toggle"><span>Enable Open Animation<small>A muted opening video, once per launch. Skip it any time.</small></span><input id="agy-anime-open-enabled" type="checkbox" role="switch"></label>' +
-          '<button type="button" class="agy-anime-import" id="agy-anime-open-choose">＋ Choose opening video</button>' +
-          '<input id="agy-anime-open-file" type="file" accept=".mp4,.webm,video/mp4,video/webm" hidden>' +
-          '<p class="agy-anime-hint">MP4 or WebM · up to 100 MB. Saved separately from your wallpaper.</p>' +
-          '<form id="agy-anime-open-url-form"><label class="agy-anime-label" for="agy-anime-open-url">Or use a direct video URL</label>' +
-            '<input id="agy-anime-open-url" class="agy-anime-url" type="url" placeholder="https://…/opening.mp4" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4096" required>' +
-            '<div class="agy-anime-url-row"><button class="agy-anime-apply" type="submit">Use video URL</button><button type="button" class="agy-anime-apply" id="agy-anime-open-preview">Preview</button></div></form>' +
-          '<p id="agy-anime-open-source" class="agy-anime-hint"></p>' +
+        '<fieldset class="agy-anime-fieldset"><legend>Open Animation</legend>' +
+          '<label class="agy-anime-toggle"><span>Open Animation<small>A muted opening scene, once per launch. Skip any time.</small></span><input id="agy-anime-open-enabled" type="checkbox" role="switch"></label>' +
+          '<label class="agy-anime-toggle"><span>Tap to Enter<small>Genshin / Suzume style. Loop until you tap.</small></span><input id="agy-anime-open-tap" type="checkbox" role="switch"></label>' +
+          '<div class="agy-anime-open-slot" role="group" aria-labelledby="agy-anime-idle-label">' +
+            '<h3 id="agy-anime-idle-label" class="agy-anime-slot-title">Idle Video</h3>' +
+            '<button type="button" class="agy-anime-import" id="agy-anime-open-choose">Choose idle video</button>' +
+            '<input id="agy-anime-open-file" type="file" accept=".mp4,.webm,video/mp4,video/webm" hidden>' +
+            '<form id="agy-anime-open-url-form"><label class="agy-anime-label" for="agy-anime-open-url">Or use a direct video URL</label>' +
+              '<input id="agy-anime-open-url" class="agy-anime-url" type="url" placeholder="https://…/idle.webm" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4096" required>' +
+              '<div class="agy-anime-url-row"><button class="agy-anime-apply" type="submit">Use idle URL</button></div></form>' +
+            '<p id="agy-anime-open-source" class="agy-anime-hint"></p>' +
+          '</div>' +
+          '<div class="agy-anime-open-slot" role="group" aria-labelledby="agy-anime-enter-label">' +
+            '<h3 id="agy-anime-enter-label" class="agy-anime-slot-title">Door Open Video <small>(optional)</small></h3>' +
+            '<button type="button" class="agy-anime-import" id="agy-anime-enter-choose">Choose door open video</button>' +
+            '<input id="agy-anime-enter-file" type="file" accept=".mp4,.webm,video/mp4,video/webm" hidden>' +
+            '<form id="agy-anime-enter-url-form"><label class="agy-anime-label" for="agy-anime-enter-url">Or use a direct video URL</label>' +
+              '<input id="agy-anime-enter-url" class="agy-anime-url" type="url" placeholder="https://…/door-open.mp4" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4096" required>' +
+              '<div class="agy-anime-url-row"><button class="agy-anime-apply" type="submit">Use door URL</button><button type="button" class="agy-anime-apply" id="agy-anime-enter-clear">Remove</button></div></form>' +
+            '<p id="agy-anime-enter-source" class="agy-anime-hint"></p>' +
+          '</div>' +
+          '<p class="agy-anime-hint">MP4 or WebM · up to 100 MB each. Without a door clip, tap to zoom into the scene.</p>' +
+          '<button type="button" class="agy-anime-import" id="agy-anime-open-preview">Preview</button>' +
         '</fieldset>' +
         '<fieldset class="agy-anime-fieldset" id="agy-anime-tuning"><legend>Make room for your code</legend></fieldset>' +
         '<label class="agy-anime-toggle"><span>Frosted chat panels<small>A subtle glass finish; code keeps its contrast.</small></span><input id="agy-anime-glass" type="checkbox" role="switch"></label>' +
-        '<label class="agy-anime-toggle"><span>Show Floating Button (🌸)<small>Off for a clean workspace. Open Studio from the ⌘ Command Palette or the command API.</small></span><input id="agy-anime-floating" type="checkbox" role="switch"></label>' +
+        '<label class="agy-anime-toggle"><span>Show Floating Button<small>Or open Studio from the Command Palette.</small></span><input id="agy-anime-floating" type="checkbox" role="switch"></label>' +
         '<p class="agy-anime-hint">Animation speed changes scenes and videos. GIFs keep their original timing. Motion pauses in the background and follows your system’s reduced-motion setting.</p>' +
         '<p id="agy-anime-status" class="agy-anime-status" role="status" aria-live="polite"></p>' +
         '<button type="button" id="agy-anime-play" class="agy-anime-import" hidden>Play muted video</button>' +
       '</div>' +
-      '<footer class="agy-anime-footer"><span aria-hidden="true">✧</span> Three worlds. No downloads. Just a little wonder.</footer>' +
+      '<footer class="agy-anime-footer">Local files stay on this device. URL videos need a connection.</footer>' +
     '</section>';
   doc.body.appendChild(panel); state.panel = panel;
   var list = panel.querySelector('#agy-anime-presets');
@@ -921,6 +947,7 @@ function buildPanel() {
   listen(panel.querySelector('#agy-anime-glass'), 'change', function (e) { setOptions({ glass: e.target.checked }); });
   listen(panel.querySelector('#agy-anime-floating'), 'change', function (e) { setOptions({ showFab: e.target.checked }); });
   listen(panel.querySelector('#agy-anime-open-enabled'), 'change', function (e) { setOptions({ openAnimEnabled: e.target.checked }); });
+  listen(panel.querySelector('#agy-anime-open-tap'), 'change', function (e) { setOptions({ openAnimTapToEnter: e.target.checked }); });
   var fileInput = panel.querySelector('#agy-anime-file');
   listen(panel.querySelector('#agy-anime-choose'), 'click', function () { fileInput.click(); });
   function uiOperation(operation) {
@@ -946,6 +973,18 @@ function buildPanel() {
   });
   listen(panel.querySelector('#agy-anime-open-url-form'), 'submit', function (e) {
     e.preventDefault(); uiOperation(setOpenAnimationUrl(panel.querySelector('#agy-anime-open-url').value));
+  });
+  var enterFileInput = panel.querySelector('#agy-anime-enter-file');
+  listen(panel.querySelector('#agy-anime-enter-choose'), 'click', function () { enterFileInput.click(); });
+  listen(enterFileInput, 'change', function () {
+    var file = enterFileInput.files && enterFileInput.files[0]; enterFileInput.value = '';
+    if (file) uiOperation(setOpenAnimationFile(file, 'enter'));
+  });
+  listen(panel.querySelector('#agy-anime-enter-url-form'), 'submit', function (e) {
+    e.preventDefault(); uiOperation(setOpenAnimationUrl(panel.querySelector('#agy-anime-enter-url').value, 'enter'));
+  });
+  listen(panel.querySelector('#agy-anime-enter-clear'), 'click', function () {
+    setOptions({ openAnimEnterSource: 'none', openAnimEnterUrl: '' });
   });
   listen(panel.querySelector('#agy-anime-open-preview'), 'click', function () { uiOperation(playOpenAnimation()); });
   listen(panel.querySelector('#agy-anime-play'), 'click', resumeWallpaper);
@@ -980,11 +1019,17 @@ function syncPanel() {
   state.panel.querySelector('#agy-anime-glass').checked = settings.glass;
   state.panel.querySelector('#agy-anime-floating').checked = settings.showFab;
   state.panel.querySelector('#agy-anime-open-enabled').checked = settings.openAnimEnabled;
+  state.panel.querySelector('#agy-anime-open-tap').checked = settings.openAnimTapToEnter;
   state.panel.querySelector('#agy-anime-open-preview').disabled = settings.openAnimSource === 'none';
-  state.panel.querySelector('#agy-anime-open-source').textContent = settings.openAnimSource === 'file' ? 'Opening video saved on this device.' :
-    (settings.openAnimSource === 'url' ? 'Direct video URL selected.' : 'No opening video selected.');
+  state.panel.querySelector('#agy-anime-open-source').textContent = settings.openAnimSource === 'file' ? 'Idle video saved on this device.' :
+    (settings.openAnimSource === 'url' ? 'Idle video URL selected.' : 'No idle video selected.');
   var openUrlInput = state.panel.querySelector('#agy-anime-open-url');
   if (doc.activeElement !== openUrlInput) openUrlInput.value = settings.openAnimUrl;
+  var enterUrlInput = state.panel.querySelector('#agy-anime-enter-url');
+  if (doc.activeElement !== enterUrlInput) enterUrlInput.value = settings.openAnimEnterUrl;
+  state.panel.querySelector('#agy-anime-enter-source').textContent = settings.openAnimEnterSource === 'file' ? 'Door video saved on this device.' :
+    (settings.openAnimEnterSource === 'url' ? 'Door video URL selected.' : 'No door clip. A cinematic zoom will be used.');
+  state.panel.querySelector('#agy-anime-enter-clear').disabled = settings.openAnimEnterSource === 'none';
   Array.prototype.forEach.call(state.panel.querySelectorAll('[data-preset]'), function (button) {
     button.setAttribute('aria-pressed', settings.source === 'preset' && settings.preset === button.dataset.preset ? 'true' : 'false');
   });
@@ -1030,79 +1075,167 @@ function cancelOpenAnimation() {
 function playOpenAnimation() {
   cancelOpenAnimation();
   if (state.destroyed || !doc.body || doc.hidden || state.suspended || settings.openAnimSource === 'none') return Promise.resolve(false);
-  var source = settings.openAnimSource, url = settings.openAnimUrl;
+  var source = settings.openAnimSource, url = settings.openAnimUrl, gated = settings.openAnimTapToEnter;
+  var enterSource = settings.openAnimEnterSource, enterUrl = settings.openAnimEnterUrl;
   return new Promise(function (resolve) {
-    var overlay, video, skip, objectUrl, timer, fadeTimer, closed = false, fading = false;
+    var overlay, video, enterVideo, skip, hint, timer, loadTimer, fadeTimer, closed = false, fading = false;
+    var phase = gated ? 'idle' : 'playing', unavailable = false, enterReady = false, enterFailed = false;
+    var objectUrls = [], disposers = [];
     var returnFocus = doc.activeElement;
+    var root = doc.getElementById('root'), rootWasInert = root && root.inert;
     var record = { dispose: dispose };
     state.openAnimation = record;
+    function on(element, type, handler) {
+      element.addEventListener(type, handler);
+      disposers.push(function () { element.removeEventListener(type, handler); });
+    }
+    function releaseInput() {
+      if (root && 'inert' in root) root.inert = rootWasInert;
+      overlay.removeAttribute('aria-modal'); overlay.style.pointerEvents = 'none';
+    }
     function dispose() {
       if (closed) return;
       closed = true;
-      window.clearTimeout(timer); window.clearTimeout(fadeTimer);
-      if (video) {
-        video.removeEventListener('ended', dismiss); video.removeEventListener('error', failed);
-        try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) { /* Still remove the overlay if a decoder has gone away. */ }
+      window.clearTimeout(timer); window.clearTimeout(loadTimer); window.clearTimeout(fadeTimer);
+      disposers.splice(0).forEach(function (remove) { remove(); });
+      [video, enterVideo].forEach(function (element) {
+        if (!element) return;
+        try { element.pause(); element.removeAttribute('src'); element.load(); } catch (e) { /* Remove even when the decoder has gone away. */ }
+      });
+      var restoreFocus = overlay.contains(doc.activeElement);
+      if (!fading) releaseInput();
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      if (restoreFocus && returnFocus && returnFocus.isConnected && !returnFocus.hidden) {
+        try { returnFocus.focus({ preventScroll: true }); } catch (e) { /* The host may have replaced the focused control. */ }
       }
-      if (overlay) {
-        overlay.removeEventListener('keydown', keydown); skip.removeEventListener('click', dismiss);
-        var restoreFocus = doc.activeElement === skip;
-        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-        if (restoreFocus && returnFocus && returnFocus.isConnected && !returnFocus.hidden) {
-          try { returnFocus.focus({ preventScroll: true }); } catch (e) { /* The host may have replaced the focused control. */ }
-        }
-      }
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrls.forEach(function (objectUrl) { URL.revokeObjectURL(objectUrl); });
       if (state.openAnimation === record) state.openAnimation = null;
       resolve(false);
     }
-    function dismiss() {
+    function dismiss(zoom) {
       if (closed || fading) return;
-      if (!overlay) { dispose(); return; }
-      fading = true; window.clearTimeout(timer);
-      // Release input immediately, then remove independently of transitionend.
-      overlay.style.pointerEvents = 'none'; overlay.style.opacity = '0';
-      fadeTimer = window.setTimeout(dispose, 380);
+      fading = true; phase = 'fading'; overlay.dataset.phase = phase;
+      window.clearTimeout(timer); window.clearTimeout(loadTimer);
+      var duration = state.reducedMotion ? 80 : (zoom === true ? 560 : 380);
+      if (hint) hint.hidden = true;
+      if (zoom === true && !state.reducedMotion) {
+        overlay.classList.add('is-zooming');
+        video.style.transform = 'scale(1.16)';
+      }
+      // Release input now; cleanup never depends on a decoder or transitionend.
+      releaseInput(); overlay.style.transitionDuration = duration + 'ms'; overlay.style.opacity = '0';
+      fadeTimer = window.setTimeout(dispose, duration);
     }
-    function failed() {
+    function failed(element) {
       if (closed || fading) return;
-      setStatus('Opening video could not play. Check the file or direct video URL.', true);
-      dismiss();
+      if (element === enterVideo) {
+        enterFailed = true;
+        if (phase === 'entering') dismiss();
+        return;
+      }
+      if (gated && phase !== 'idle') return;
+      setStatus('Opening video could not play. Tap anywhere or Skip to enter.', true);
+      unavailable = true; window.clearTimeout(loadTimer);
+      if (!gated) dismiss();
+      resolve(true);
+    }
+    function play(element) {
+      if (closed || fading) return;
+      try {
+        var playing = element.play();
+        if (playing && typeof playing.then === 'function') playing.then(function () {
+          if (closed || fading || (element === video && phase === 'entering')) element.pause();
+        }).catch(function () { failed(element); });
+      } catch (error) { failed(element); }
+    }
+    function enteringDeadline() {
+      window.clearTimeout(timer);
+      // Progress, not total clip length, bounds a stalled door video.
+      timer = window.setTimeout(function () { dismiss(); }, 10000);
+    }
+    function enter() {
+      if (closed || fading) return;
+      if (!gated || phase === 'entering' || unavailable || video.readyState < 2) { dismiss(); return; }
+      if (enterSource === 'none' || enterFailed) { dismiss(true); return; }
+      phase = 'entering'; overlay.dataset.phase = phase; hint.hidden = true;
+      window.clearTimeout(loadTimer); enteringDeadline();
+      if (enterReady) play(enterVideo);
+    }
+    function clicked(event) {
+      event.preventDefault(); event.stopPropagation();
+      if (event.target === skip || skip.contains(event.target)) dismiss();
+      else enter();
     }
     function keydown(event) {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss(); }
       else if (event.key === 'Tab') { event.preventDefault(); skip.focus(); }
+      else if ((event.key === 'Enter' || event.key === ' ') && event.target !== skip) {
+        event.preventDefault(); event.stopPropagation(); enter();
+      }
     }
-    // Bound even IndexedDB preparation, a stalled decoder, or a pending play().
-    // Never wait for metadata, network, transitionend, or the play promise to exit.
-    timer = window.setTimeout(dismiss, settings.openAnimDurationMs);
-    var media = source === 'file' ? readOpenAnimationFile() : Promise.resolve(null);
-    media.then(function (blob) {
-      if (closed || fading || state.destroyed) return;
-      if (source === 'file') { objectUrl = URL.createObjectURL(blob); url = objectUrl; }
-      else url = validateMediaUrl(url);
-      overlay = doc.createElement('div'); overlay.id = 'agy-anime-open-animation';
-      overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-label', 'Opening video');
-      // Critical geometry/fade remain safe even if the stylesheet fails to load.
-      overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483645;opacity:1;transition:opacity 380ms ease;';
-      video = doc.createElement('video'); video.className = 'agy-anime-open-video';
-      video.autoplay = true; video.muted = true; video.defaultMuted = true; video.playsInline = true;
-      video.preload = 'auto'; video.disablePictureInPicture = true;
-      ['autoplay', 'muted', 'playsinline', 'disableRemotePlayback'].forEach(function (name) { video.setAttribute(name, ''); });
-      video.setAttribute('aria-hidden', 'true'); video.setAttribute('referrerpolicy', 'no-referrer');
-      video.style.cssText = 'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none;';
-      skip = doc.createElement('button'); skip.type = 'button'; skip.className = 'agy-anime-open-skip'; skip.textContent = 'Skip';
-      skip.setAttribute('aria-label', 'Skip opening video');
-      video.addEventListener('ended', dismiss); video.addEventListener('error', failed);
-      skip.addEventListener('click', dismiss); overlay.addEventListener('keydown', keydown);
-      overlay.appendChild(video); overlay.appendChild(skip); doc.body.appendChild(overlay);
-      skip.focus({ preventScroll: true }); video.src = url;
-      try {
-        var playing = video.play();
-        if (playing && typeof playing.catch === 'function') playing.catch(failed);
-      } catch (error) { failed(); }
-      resolve(true);
-    }).catch(failed);
+    function createVideo(isEnter) {
+      var element = doc.createElement('video');
+      element.className = 'agy-anime-open-video' + (isEnter ? ' agy-anime-enter-video' : '');
+      element.autoplay = !isEnter; element.loop = !isEnter && gated;
+      element.muted = true; element.defaultMuted = true; element.playsInline = true;
+      element.preload = 'auto'; element.disablePictureInPicture = true;
+      ['muted', 'playsinline', 'disableRemotePlayback'].forEach(function (name) { element.setAttribute(name, ''); });
+      if (!isEnter) element.setAttribute('autoplay', '');
+      element.setAttribute('aria-hidden', 'true'); element.setAttribute('referrerpolicy', 'no-referrer');
+      element.style.cssText = 'position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;pointer-events:none;';
+      if (isEnter) element.style.opacity = '0';
+      on(element, 'error', function () { failed(element); });
+      on(element, 'ended', function () { if (!gated || (isEnter && phase === 'entering')) dismiss(); });
+      on(element, 'playing', function () {
+        if (closed || fading) return;
+        if (isEnter && phase === 'entering') {
+          enterVideo.style.opacity = '1'; video.style.opacity = '0'; video.pause(); enteringDeadline();
+        } else if (!isEnter) window.clearTimeout(loadTimer);
+      });
+      if (isEnter) on(element, 'timeupdate', function () { if (phase === 'entering' && !fading) enteringDeadline(); });
+      overlay.appendChild(element); return element;
+    }
+    function prepare(element, selectedSource, selectedUrl, slot) {
+      var media = selectedSource === 'file' ? readOpenAnimationFile(slot) : Promise.resolve(null);
+      return media.then(function (blob) {
+        if (closed || fading || state.destroyed) return false;
+        if (selectedSource === 'file') { selectedUrl = URL.createObjectURL(blob); objectUrls.push(selectedUrl); }
+        else selectedUrl = validateMediaUrl(selectedUrl);
+        element.src = selectedUrl;
+        return true;
+      });
+    }
+    overlay = doc.createElement('div'); overlay.id = 'agy-anime-open-animation'; overlay.tabIndex = -1;
+    overlay.dataset.phase = phase;
+    overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', gated ? 'Tap anywhere to enter' : 'Opening video');
+    // Controls mount before storage/network work: even an unresolved read is skippable.
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483645;overflow:hidden;background:#080b13;opacity:1;transition:opacity 380ms ease;';
+    video = createVideo(false);
+    if (gated && enterSource !== 'none') enterVideo = createVideo(true);
+    var bloom = doc.createElement('div'); bloom.className = 'agy-anime-open-bloom'; bloom.setAttribute('aria-hidden', 'true');
+    overlay.appendChild(bloom);
+    if (gated) {
+      hint = doc.createElement('p'); hint.className = 'agy-anime-open-hint'; hint.textContent = 'Tap anywhere to enter';
+      overlay.appendChild(hint);
+    }
+    skip = doc.createElement('button'); skip.type = 'button'; skip.className = 'agy-anime-open-skip'; skip.textContent = 'Skip';
+    skip.setAttribute('aria-label', 'Skip opening video'); overlay.appendChild(skip);
+    on(overlay, 'click', clicked); on(overlay, 'keydown', keydown);
+    doc.body.appendChild(overlay);
+    if (root && 'inert' in root) root.inert = true;
+    overlay.focus({ preventScroll: true });
+    if (!gated) timer = window.setTimeout(function () { dismiss(); }, settings.openAnimDurationMs);
+    else loadTimer = window.setTimeout(function () { failed(video); }, 6000);
+    prepare(video, source, url, 'idle').then(function (ready) {
+      if (!ready) return;
+      play(video); resolve(true);
+    }).catch(function () { failed(video); });
+    if (enterVideo) prepare(enterVideo, enterSource, enterUrl, 'enter').then(function (ready) {
+      if (!ready) return;
+      enterReady = true;
+      if (phase === 'entering') play(enterVideo);
+    }).catch(function () { failed(enterVideo); });
   });
 }
 
@@ -1276,13 +1409,18 @@ function setEnabled(enabled) {
 function setOptions(options) {
   if (!options || typeof options !== 'object' || state.destroyed) return copySettings(settings);
   var next = copySettings(settings);
-  ['opacity', 'dim', 'blur', 'speed', 'glass', 'showFab', 'buttonPosition', 'openAnimEnabled', 'openAnimSource', 'openAnimUrl', 'openAnimDurationMs'].forEach(function (key) {
+  ['opacity', 'dim', 'blur', 'speed', 'glass', 'showFab', 'buttonPosition', 'openAnimEnabled', 'openAnimTapToEnter',
+    'openAnimSource', 'openAnimUrl', 'openAnimEnterSource', 'openAnimEnterUrl', 'openAnimDurationMs'].forEach(function (key) {
     if (Object.prototype.hasOwnProperty.call(options, key)) next[key] = options[key];
   });
   if (!Object.prototype.hasOwnProperty.call(options, 'showFab') && typeof options.floatingButton === 'boolean') next.showFab = options.floatingButton;
   next = sanitizeSettings(next);
-  if (next.openAnimSource !== settings.openAnimSource || next.openAnimUrl !== settings.openAnimUrl || (!next.openAnimEnabled && settings.openAnimEnabled)) {
-    cancelOpenAnimation(); state.openAnimSelection++;
+  if (next.openAnimSource !== settings.openAnimSource || next.openAnimUrl !== settings.openAnimUrl) state.openAnimSelection++;
+  if (next.openAnimEnterSource !== settings.openAnimEnterSource || next.openAnimEnterUrl !== settings.openAnimEnterUrl) state.openAnimEnterSelection++;
+  if (next.openAnimSource !== settings.openAnimSource || next.openAnimUrl !== settings.openAnimUrl ||
+      next.openAnimEnterSource !== settings.openAnimEnterSource || next.openAnimEnterUrl !== settings.openAnimEnterUrl ||
+      next.openAnimTapToEnter !== settings.openAnimTapToEnter || (!next.openAnimEnabled && settings.openAnimEnabled)) {
+    cancelOpenAnimation();
   }
   settings = next;
   applySettings(); announceChange(false); return copySettings(settings);
@@ -1358,7 +1496,7 @@ function install() {
     if (event.key !== STORAGE_KEY && event.key !== null) return;
     var next = readSettings(settings);
     if (JSON.stringify(next) === JSON.stringify(settings)) return;
-    cancelPendingMedia(); resetMediaRecovery(); cancelOpenAnimation(); state.openAnimSelection++;
+    cancelPendingMedia(); resetMediaRecovery(); cancelOpenAnimation(); state.openAnimSelection++; state.openAnimEnterSelection++;
     settings = next; applySettings();
   });
   applySettings();

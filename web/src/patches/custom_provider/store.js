@@ -70,6 +70,17 @@ function cpMerge(base, extra) {
   return out;
 }
 var cpEfforts = ['none', 'low', 'medium', 'high', 'xhigh'];
+var cpClientIdentities = [
+  { id: 'opencode', name: 'OpenCode', userAgent: 'opencode/1.0.0' },
+  { id: 'claude-code', name: 'Claude Code', userAgent: 'claude-code/1.0.0' },
+  { id: 'codex', name: 'Codex', userAgent: 'codex_cli_rs/0.1.0' },
+  { id: 'cursor', name: 'Cursor', userAgent: 'Cursor/0.45.0' },
+  { id: 'custom', name: 'Custom', userAgent: '' }
+];
+function cpUserAgent(profile) {
+  var identity = cpClientIdentities.filter(function (item) { return item.id === profile.clientIdentity; })[0] || cpClientIdentities[0];
+  return identity.id === 'custom' ? profile.customUserAgent : identity.userAgent;
+}
 function cpNormalizeModel(value, defaults) {
   if (typeof value === 'string') value = { modelId: value };
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid model configuration.');
@@ -120,6 +131,12 @@ function cpNormalizeProfile(value) {
   if (/[\r\n\x00]/.test(apiKey)) throw new Error('API key cannot contain line breaks.');
   var name = cpText(value.name, 120).trim();
   if (!name) throw new Error('Give this provider a name.');
+  var identity = value.clientIdentity == null ? 'opencode' : value.clientIdentity;
+  if (!cpClientIdentities.some(function (item) { return item.id === identity; })) throw new Error('Choose a supported client identity.');
+  var customUserAgent = value.customUserAgent == null ? '' : value.customUserAgent;
+  if (typeof customUserAgent !== 'string' || customUserAgent.length > 1000 || /[\x00-\x1f\x7f]/.test(customUserAgent)) throw new Error('Custom User-Agent must be a string without control characters (max 1000 characters).');
+  customUserAgent = customUserAgent.trim();
+  if (identity === 'custom' && !customUserAgent) throw new Error('Enter a custom User-Agent.');
   var temperature = cpNumber(value.temperature, null, 0, protocol === 'anthropic' ? 1 : 2, false, 'Temperature');
   var maxTokens = cpNumber(value.maxTokens, 4096, 1, 1000000, true, 'Max tokens');
   if (value.models !== undefined && (!Array.isArray(value.models) || value.models.length > 2000)) throw new Error('Use a models array with up to 2000 entries.');
@@ -138,6 +155,7 @@ function cpNormalizeProfile(value) {
   return {
     id: cpText(value.id || cpId('provider'), 180), name: name, baseUrl: base,
     apiKey: apiKey, model: selected, protocol: protocol,
+    clientIdentity: identity, customUserAgent: customUserAgent,
     customHeaders: cpHeaders(value.customHeaders),
     temperature: temperature, maxTokens: maxTokens,
     systemPrompt: cpText(value.systemPrompt, 100000),

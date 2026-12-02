@@ -5,79 +5,167 @@ function cancelOpenAnimation() {
 function playOpenAnimation() {
   cancelOpenAnimation();
   if (state.destroyed || !doc.body || doc.hidden || state.suspended || settings.openAnimSource === 'none') return Promise.resolve(false);
-  var source = settings.openAnimSource, url = settings.openAnimUrl;
+  var source = settings.openAnimSource, url = settings.openAnimUrl, gated = settings.openAnimTapToEnter;
+  var enterSource = settings.openAnimEnterSource, enterUrl = settings.openAnimEnterUrl;
   return new Promise(function (resolve) {
-    var overlay, video, skip, objectUrl, timer, fadeTimer, closed = false, fading = false;
+    var overlay, video, enterVideo, skip, hint, timer, loadTimer, fadeTimer, closed = false, fading = false;
+    var phase = gated ? 'idle' : 'playing', unavailable = false, enterReady = false, enterFailed = false;
+    var objectUrls = [], disposers = [];
     var returnFocus = doc.activeElement;
+    var root = doc.getElementById('root'), rootWasInert = root && root.inert;
     var record = { dispose: dispose };
     state.openAnimation = record;
+    function on(element, type, handler) {
+      element.addEventListener(type, handler);
+      disposers.push(function () { element.removeEventListener(type, handler); });
+    }
+    function releaseInput() {
+      if (root && 'inert' in root) root.inert = rootWasInert;
+      overlay.removeAttribute('aria-modal'); overlay.style.pointerEvents = 'none';
+    }
     function dispose() {
       if (closed) return;
       closed = true;
-      window.clearTimeout(timer); window.clearTimeout(fadeTimer);
-      if (video) {
-        video.removeEventListener('ended', dismiss); video.removeEventListener('error', failed);
-        try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) { /* Still remove the overlay if a decoder has gone away. */ }
+      window.clearTimeout(timer); window.clearTimeout(loadTimer); window.clearTimeout(fadeTimer);
+      disposers.splice(0).forEach(function (remove) { remove(); });
+      [video, enterVideo].forEach(function (element) {
+        if (!element) return;
+        try { element.pause(); element.removeAttribute('src'); element.load(); } catch (e) { /* Remove even when the decoder has gone away. */ }
+      });
+      var restoreFocus = overlay.contains(doc.activeElement);
+      if (!fading) releaseInput();
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      if (restoreFocus && returnFocus && returnFocus.isConnected && !returnFocus.hidden) {
+        try { returnFocus.focus({ preventScroll: true }); } catch (e) { /* The host may have replaced the focused control. */ }
       }
-      if (overlay) {
-        overlay.removeEventListener('keydown', keydown); skip.removeEventListener('click', dismiss);
-        var restoreFocus = doc.activeElement === skip;
-        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-        if (restoreFocus && returnFocus && returnFocus.isConnected && !returnFocus.hidden) {
-          try { returnFocus.focus({ preventScroll: true }); } catch (e) { /* The host may have replaced the focused control. */ }
-        }
-      }
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrls.forEach(function (objectUrl) { URL.revokeObjectURL(objectUrl); });
       if (state.openAnimation === record) state.openAnimation = null;
       resolve(false);
     }
-    function dismiss() {
+    function dismiss(zoom) {
       if (closed || fading) return;
-      if (!overlay) { dispose(); return; }
-      fading = true; window.clearTimeout(timer);
-      // Release input immediately, then remove independently of transitionend.
-      overlay.style.pointerEvents = 'none'; overlay.style.opacity = '0';
-      fadeTimer = window.setTimeout(dispose, 380);
+      fading = true; phase = 'fading'; overlay.dataset.phase = phase;
+      window.clearTimeout(timer); window.clearTimeout(loadTimer);
+      var duration = state.reducedMotion ? 80 : (zoom === true ? 560 : 380);
+      if (hint) hint.hidden = true;
+      if (zoom === true && !state.reducedMotion) {
+        overlay.classList.add('is-zooming');
+        video.style.transform = 'scale(1.16)';
+      }
+      // Release input now; cleanup never depends on a decoder or transitionend.
+      releaseInput(); overlay.style.transitionDuration = duration + 'ms'; overlay.style.opacity = '0';
+      fadeTimer = window.setTimeout(dispose, duration);
     }
-    function failed() {
+    function failed(element) {
       if (closed || fading) return;
-      setStatus('Opening video could not play. Check the file or direct video URL.', true);
-      dismiss();
+      if (element === enterVideo) {
+        enterFailed = true;
+        if (phase === 'entering') dismiss();
+        return;
+      }
+      if (gated && phase !== 'idle') return;
+      setStatus('Opening video could not play. Tap anywhere or Skip to enter.', true);
+      unavailable = true; window.clearTimeout(loadTimer);
+      if (!gated) dismiss();
+      resolve(true);
+    }
+    function play(element) {
+      if (closed || fading) return;
+      try {
+        var playing = element.play();
+        if (playing && typeof playing.then === 'function') playing.then(function () {
+          if (closed || fading || (element === video && phase === 'entering')) element.pause();
+        }).catch(function () { failed(element); });
+      } catch (error) { failed(element); }
+    }
+    function enteringDeadline() {
+      window.clearTimeout(timer);
+      // Progress, not total clip length, bounds a stalled door video.
+      timer = window.setTimeout(function () { dismiss(); }, 10000);
+    }
+    function enter() {
+      if (closed || fading) return;
+      if (!gated || phase === 'entering' || unavailable || video.readyState < 2) { dismiss(); return; }
+      if (enterSource === 'none' || enterFailed) { dismiss(true); return; }
+      phase = 'entering'; overlay.dataset.phase = phase; hint.hidden = true;
+      window.clearTimeout(loadTimer); enteringDeadline();
+      if (enterReady) play(enterVideo);
+    }
+    function clicked(event) {
+      event.preventDefault(); event.stopPropagation();
+      if (event.target === skip || skip.contains(event.target)) dismiss();
+      else enter();
     }
     function keydown(event) {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss(); }
       else if (event.key === 'Tab') { event.preventDefault(); skip.focus(); }
+      else if ((event.key === 'Enter' || event.key === ' ') && event.target !== skip) {
+        event.preventDefault(); event.stopPropagation(); enter();
+      }
     }
-    // Bound even IndexedDB preparation, a stalled decoder, or a pending play().
-    // Never wait for metadata, network, transitionend, or the play promise to exit.
-    timer = window.setTimeout(dismiss, settings.openAnimDurationMs);
-    var media = source === 'file' ? readOpenAnimationFile() : Promise.resolve(null);
-    media.then(function (blob) {
-      if (closed || fading || state.destroyed) return;
-      if (source === 'file') { objectUrl = URL.createObjectURL(blob); url = objectUrl; }
-      else url = validateMediaUrl(url);
-      overlay = doc.createElement('div'); overlay.id = 'agy-anime-open-animation';
-      overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-label', 'Opening video');
-      // Critical geometry/fade remain safe even if the stylesheet fails to load.
-      overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483645;opacity:1;transition:opacity 380ms ease;';
-      video = doc.createElement('video'); video.className = 'agy-anime-open-video';
-      video.autoplay = true; video.muted = true; video.defaultMuted = true; video.playsInline = true;
-      video.preload = 'auto'; video.disablePictureInPicture = true;
-      ['autoplay', 'muted', 'playsinline', 'disableRemotePlayback'].forEach(function (name) { video.setAttribute(name, ''); });
-      video.setAttribute('aria-hidden', 'true'); video.setAttribute('referrerpolicy', 'no-referrer');
-      video.style.cssText = 'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none;';
-      skip = doc.createElement('button'); skip.type = 'button'; skip.className = 'agy-anime-open-skip'; skip.textContent = 'Skip';
-      skip.setAttribute('aria-label', 'Skip opening video');
-      video.addEventListener('ended', dismiss); video.addEventListener('error', failed);
-      skip.addEventListener('click', dismiss); overlay.addEventListener('keydown', keydown);
-      overlay.appendChild(video); overlay.appendChild(skip); doc.body.appendChild(overlay);
-      skip.focus({ preventScroll: true }); video.src = url;
-      try {
-        var playing = video.play();
-        if (playing && typeof playing.catch === 'function') playing.catch(failed);
-      } catch (error) { failed(); }
-      resolve(true);
-    }).catch(failed);
+    function createVideo(isEnter) {
+      var element = doc.createElement('video');
+      element.className = 'agy-anime-open-video' + (isEnter ? ' agy-anime-enter-video' : '');
+      element.autoplay = !isEnter; element.loop = !isEnter && gated;
+      element.muted = true; element.defaultMuted = true; element.playsInline = true;
+      element.preload = 'auto'; element.disablePictureInPicture = true;
+      ['muted', 'playsinline', 'disableRemotePlayback'].forEach(function (name) { element.setAttribute(name, ''); });
+      if (!isEnter) element.setAttribute('autoplay', '');
+      element.setAttribute('aria-hidden', 'true'); element.setAttribute('referrerpolicy', 'no-referrer');
+      element.style.cssText = 'position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;pointer-events:none;';
+      if (isEnter) element.style.opacity = '0';
+      on(element, 'error', function () { failed(element); });
+      on(element, 'ended', function () { if (!gated || (isEnter && phase === 'entering')) dismiss(); });
+      on(element, 'playing', function () {
+        if (closed || fading) return;
+        if (isEnter && phase === 'entering') {
+          enterVideo.style.opacity = '1'; video.style.opacity = '0'; video.pause(); enteringDeadline();
+        } else if (!isEnter) window.clearTimeout(loadTimer);
+      });
+      if (isEnter) on(element, 'timeupdate', function () { if (phase === 'entering' && !fading) enteringDeadline(); });
+      overlay.appendChild(element); return element;
+    }
+    function prepare(element, selectedSource, selectedUrl, slot) {
+      var media = selectedSource === 'file' ? readOpenAnimationFile(slot) : Promise.resolve(null);
+      return media.then(function (blob) {
+        if (closed || fading || state.destroyed) return false;
+        if (selectedSource === 'file') { selectedUrl = URL.createObjectURL(blob); objectUrls.push(selectedUrl); }
+        else selectedUrl = validateMediaUrl(selectedUrl);
+        element.src = selectedUrl;
+        return true;
+      });
+    }
+    overlay = doc.createElement('div'); overlay.id = 'agy-anime-open-animation'; overlay.tabIndex = -1;
+    overlay.dataset.phase = phase;
+    overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', gated ? 'Tap anywhere to enter' : 'Opening video');
+    // Controls mount before storage/network work: even an unresolved read is skippable.
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483645;overflow:hidden;background:#080b13;opacity:1;transition:opacity 380ms ease;';
+    video = createVideo(false);
+    if (gated && enterSource !== 'none') enterVideo = createVideo(true);
+    var bloom = doc.createElement('div'); bloom.className = 'agy-anime-open-bloom'; bloom.setAttribute('aria-hidden', 'true');
+    overlay.appendChild(bloom);
+    if (gated) {
+      hint = doc.createElement('p'); hint.className = 'agy-anime-open-hint'; hint.textContent = 'Tap anywhere to enter';
+      overlay.appendChild(hint);
+    }
+    skip = doc.createElement('button'); skip.type = 'button'; skip.className = 'agy-anime-open-skip'; skip.textContent = 'Skip';
+    skip.setAttribute('aria-label', 'Skip opening video'); overlay.appendChild(skip);
+    on(overlay, 'click', clicked); on(overlay, 'keydown', keydown);
+    doc.body.appendChild(overlay);
+    if (root && 'inert' in root) root.inert = true;
+    overlay.focus({ preventScroll: true });
+    if (!gated) timer = window.setTimeout(function () { dismiss(); }, settings.openAnimDurationMs);
+    else loadTimer = window.setTimeout(function () { failed(video); }, 6000);
+    prepare(video, source, url, 'idle').then(function (ready) {
+      if (!ready) return;
+      play(video); resolve(true);
+    }).catch(function () { failed(video); });
+    if (enterVideo) prepare(enterVideo, enterSource, enterUrl, 'enter').then(function (ready) {
+      if (!ready) return;
+      enterReady = true;
+      if (phase === 'entering') play(enterVideo);
+    }).catch(function () { failed(enterVideo); });
   });
 }
 
@@ -251,13 +339,18 @@ function setEnabled(enabled) {
 function setOptions(options) {
   if (!options || typeof options !== 'object' || state.destroyed) return copySettings(settings);
   var next = copySettings(settings);
-  ['opacity', 'dim', 'blur', 'speed', 'glass', 'showFab', 'buttonPosition', 'openAnimEnabled', 'openAnimSource', 'openAnimUrl', 'openAnimDurationMs'].forEach(function (key) {
+  ['opacity', 'dim', 'blur', 'speed', 'glass', 'showFab', 'buttonPosition', 'openAnimEnabled', 'openAnimTapToEnter',
+    'openAnimSource', 'openAnimUrl', 'openAnimEnterSource', 'openAnimEnterUrl', 'openAnimDurationMs'].forEach(function (key) {
     if (Object.prototype.hasOwnProperty.call(options, key)) next[key] = options[key];
   });
   if (!Object.prototype.hasOwnProperty.call(options, 'showFab') && typeof options.floatingButton === 'boolean') next.showFab = options.floatingButton;
   next = sanitizeSettings(next);
-  if (next.openAnimSource !== settings.openAnimSource || next.openAnimUrl !== settings.openAnimUrl || (!next.openAnimEnabled && settings.openAnimEnabled)) {
-    cancelOpenAnimation(); state.openAnimSelection++;
+  if (next.openAnimSource !== settings.openAnimSource || next.openAnimUrl !== settings.openAnimUrl) state.openAnimSelection++;
+  if (next.openAnimEnterSource !== settings.openAnimEnterSource || next.openAnimEnterUrl !== settings.openAnimEnterUrl) state.openAnimEnterSelection++;
+  if (next.openAnimSource !== settings.openAnimSource || next.openAnimUrl !== settings.openAnimUrl ||
+      next.openAnimEnterSource !== settings.openAnimEnterSource || next.openAnimEnterUrl !== settings.openAnimEnterUrl ||
+      next.openAnimTapToEnter !== settings.openAnimTapToEnter || (!next.openAnimEnabled && settings.openAnimEnabled)) {
+    cancelOpenAnimation();
   }
   settings = next;
   applySettings(); announceChange(false); return copySettings(settings);
@@ -333,7 +426,7 @@ function install() {
     if (event.key !== STORAGE_KEY && event.key !== null) return;
     var next = readSettings(settings);
     if (JSON.stringify(next) === JSON.stringify(settings)) return;
-    cancelPendingMedia(); resetMediaRecovery(); cancelOpenAnimation(); state.openAnimSelection++;
+    cancelPendingMedia(); resetMediaRecovery(); cancelOpenAnimation(); state.openAnimSelection++; state.openAnimEnterSelection++;
     settings = next; applySettings();
   });
   applySettings();

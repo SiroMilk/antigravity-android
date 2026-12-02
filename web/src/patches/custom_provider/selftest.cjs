@@ -121,6 +121,50 @@ test('model discovery uses absolute URLs, vendor auth and never core CSRF or coo
   assert.equal(request.init.redirect, 'error');
 });
 
+test('provider identity sends the chosen User-Agent for discovery and chat and persists with the profile', async () => {
+  const requests = [];
+  const { store, client, disk } = fixture(async (_url, init) => {
+    requests.push(init);
+    return init.method === 'GET' ? Response.json({ data: [] }) : Response.json({ choices: [{ message: { content: 'OK' } }] });
+  });
+  const original = profile(store);
+  const cases = [
+    [undefined, 'opencode/1.0.0'], ['opencode', 'opencode/1.0.0'],
+    ['claude-code', 'claude-code/1.0.0'], ['codex', 'codex_cli_rs/0.1.0'],
+    ['cursor', 'Cursor/0.45.0'], ['custom', 'MyCodingClient/2.0']
+  ];
+  for (const [clientIdentity, want] of cases) {
+    const p = store.save({ ...original, clientIdentity, customUserAgent: clientIdentity === 'custom' ? want : '' });
+    await client.fetchModels(p);
+    await client.chat([{ role: 'user', content: 'Hi' }], { provider: p, stream: false });
+    assert.equal(requests.at(-2).headers.get('User-Agent'), want);
+    assert.equal(requests.at(-1).headers.get('User-Agent'), want);
+    const loaded = fixture(undefined, Object.fromEntries(disk)).store.active();
+    assert.equal(loaded.clientIdentity, clientIdentity || 'opencode');
+    assert.equal(loaded.customUserAgent, clientIdentity === 'custom' ? want : '');
+  }
+});
+
+test('explicit mixed-case User-Agent headers override provider identity without combining values', async () => {
+  let headers;
+  const { store, client } = fixture(async (_url, init) => { headers = init.headers; return Response.json({ data: [] }); });
+  for (const name of ['User-Agent', 'user-agent', 'uSeR-aGeNt']) {
+    await client.fetchModels({ ...profile(store), clientIdentity: 'codex', customHeaders: { [name]: 'ExplicitClient/3.0' } });
+    assert.equal(headers.get('user-agent'), 'ExplicitClient/3.0');
+  }
+});
+
+test('unknown identities and unsafe or empty custom User-Agents fail before saving', () => {
+  const { store } = fixture();
+  const p = profile(store);
+  for (const changes of [{ clientIdentity: 'unknown' }, { clientIdentity: 'custom' },
+    { clientIdentity: 'custom', customUserAgent: 'bad\r\nX-Injected: true' },
+    { clientIdentity: 'custom', customUserAgent: 'x'.repeat(1001) }]) {
+    assert.throws(() => store.save({ ...p, ...changes }), /identity|User-Agent/i);
+  }
+  assert.equal(store.list().length, 0);
+});
+
 test('OpenAI streaming handles byte-split UTF-8, CRLF, comments and missing final newline', async () => {
   const text = ': ping\r\ndata: {"choices":[{"delta":{"content":"Chào "}}]}\r\n\r\ndata: {"choices":[{"delta":{"content":"bạn"},"finish_reason":"stop"}]}\r\n\r\ndata: [DONE]';
   const bytes = new TextEncoder().encode(text);

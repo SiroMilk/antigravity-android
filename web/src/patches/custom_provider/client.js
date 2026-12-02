@@ -68,13 +68,14 @@ var cpClient = (function () {
   }
   function safeError(profile, text) {
     var out = String(text || 'Provider request failed.');
-    var secrets = [profile.apiKey];
+    var secrets = [profile.apiKey, profile.customUserAgent];
     Object.keys(profile.customHeaders || {}).forEach(function (key) { secrets.push(profile.customHeaders[key]); });
     secrets.forEach(function (secret) { if (secret && secret.length > 3) out = out.split(secret).join('[redacted]'); });
     return out.slice(0, 700);
   }
   function headers(profile, post) {
     var h = new Headers({ Accept: post ? 'text/event-stream, application/json' : 'application/json' });
+    h.set('User-Agent', cpUserAgent(profile));
     if (profile.protocol === 'anthropic') {
       h.set('anthropic-version', '2023-06-01');
       h.set('anthropic-dangerous-direct-browser-access', 'true');

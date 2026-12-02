@@ -146,13 +146,20 @@ public final class NativeHttpBridge {
             connection.setUseCaches(false);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestMethod(payload.optString("method", "GET").toUpperCase(Locale.US));
+            boolean hasUserAgent = false;
             if (payload.has("headers") && !payload.isNull("headers")) {
                 JSONObject headers = payload.getJSONObject("headers");
                 Iterator<String> names = headers.keys();
                 while (names.hasNext()) {
                     String name = names.next();
                     connection.setRequestProperty(name, headers.getString(name));
+                    if ("User-Agent".equalsIgnoreCase(name)) {
+                        hasUserAgent = true;
+                    }
                 }
+            }
+            if (!hasUserAgent) {
+                connection.setRequestProperty("User-Agent", "opencode/1.0.0");
             }
             if (payload.has("body") && !payload.isNull("body")) {
                 byte[] body = payload.getString("body").getBytes("UTF-8");

@@ -18,7 +18,8 @@ var DEFAULTS = {
   enabled: false, preset: 'sakura_night', source: 'preset',
   opacity: 0.9, dim: 0.28, blur: 0, speed: 1,
   glass: true, showFab: false, floatingButton: false, buttonPosition: null, media: null,
-  openAnimEnabled: false, openAnimSource: 'none', openAnimUrl: '', openAnimDurationMs: 3800
+  openAnimEnabled: false, openAnimTapToEnter: true,
+  openAnimSource: 'none', openAnimUrl: '', openAnimEnterSource: 'none', openAnimEnterUrl: '', openAnimDurationMs: 3800
 };
 
 function isPreset(id) {
@@ -32,18 +33,20 @@ function copySettings(value) { return JSON.parse(JSON.stringify(value)); }
 function sanitizeSettings(input) {
   var s = input && typeof input === 'object' ? input : {};
   var result = copySettings(DEFAULTS);
-  ['enabled', 'glass', 'openAnimEnabled'].forEach(function (key) {
+  ['enabled', 'glass', 'openAnimEnabled', 'openAnimTapToEnter'].forEach(function (key) {
     if (typeof s[key] === 'boolean') result[key] = s[key];
   });
   // Keep the original public option as an alias for existing integrations.
   result.showFab = typeof s.showFab === 'boolean' ? s.showFab : (typeof s.floatingButton === 'boolean' ? s.floatingButton : false);
   result.floatingButton = result.showFab;
   result.openAnimDurationMs = numberOption(s.openAnimDurationMs, 3800, 1500, 8000);
-  if (s.openAnimSource === 'file' || s.openAnimSource === 'url') result.openAnimSource = s.openAnimSource;
-  if (typeof s.openAnimUrl === 'string' && s.openAnimUrl.trim()) {
-    try { result.openAnimUrl = validateMediaUrl(s.openAnimUrl); } catch (e) { /* Do not persist unsafe URLs. */ }
-  }
-  if (result.openAnimSource === 'url' && !result.openAnimUrl) result.openAnimSource = 'none';
+  ['openAnim', 'openAnimEnter'].forEach(function (prefix) {
+    if (s[prefix + 'Source'] === 'file' || s[prefix + 'Source'] === 'url') result[prefix + 'Source'] = s[prefix + 'Source'];
+    if (typeof s[prefix + 'Url'] === 'string' && s[prefix + 'Url'].trim()) {
+      try { result[prefix + 'Url'] = validateMediaUrl(s[prefix + 'Url']); } catch (e) { /* Do not persist unsafe URLs. */ }
+    }
+    if (result[prefix + 'Source'] === 'url' && !result[prefix + 'Url']) result[prefix + 'Source'] = 'none';
+  });
   if (isPreset(s.preset)) result.preset = s.preset;
   result.opacity = numberOption(s.opacity, result.opacity, 0.1, 1);
   result.dim = numberOption(s.dim, result.dim, 0, 0.85);
@@ -92,7 +95,7 @@ var state = {
   panel: null, panelOpen: false, fab: null, returnFocus: null,
   appRoot: null, rootWasInert: false, status: '', statusError: false,
   playbackBlocked: false, db: null, dbPromise: null, suppressClick: false,
-  openAnimation: null, openAnimSelection: 0
+  openAnimation: null, openAnimSelection: 0, openAnimEnterSelection: 0
 };
 
 function listen(target, type, handler, options) {

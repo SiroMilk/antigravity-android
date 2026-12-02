@@ -21,7 +21,7 @@ const server = http.createServer((req, res) => {
   if (req.url === '/wallpaper.js') { res.setHeader('Content-Type', 'text/javascript; charset=utf-8'); res.end(bundle); }
   else if (req.url === '/fixture.png') { res.setHeader('Content-Type', 'image/png'); res.end(png); }
   else if (req.url === '/fixture.gif') { res.setHeader('Content-Type', 'image/gif'); res.end(gif); }
-  else if (req.url === '/fixture.webm' && webm) { res.setHeader('Content-Type', 'video/webm'); res.end(webm); }
+  else if ((req.url === '/fixture.webm' || req.url === '/door.webm') && webm) { res.setHeader('Content-Type', 'video/webm'); res.end(webm); }
   else if (req.url === '/invalid.webm') { res.writeHead(404); res.end(); }
   else if (req.url === '/anime_wallpaper.css' || req.url === '/compiled_tailwind.css') {
     res.setHeader('Content-Type', 'text/css; charset=utf-8'); res.end(fs.readFileSync(path.join(web, req.url.slice(1))));
@@ -123,6 +123,10 @@ async function test(name, expression) {
     const s=AgyAnimeWallpaper.getSettings();
     return s.showFab===false && !s.openAnimEnabled && s.openAnimSource==='none' && s.openAnimUrl==='' &&
       s.openAnimDurationMs===3800 && document.querySelector('#agy-anime-fab').hidden && !document.querySelector('#agy-anime-open-animation');
+  })()`);
+  await test('opening gates default to tap-to-enter with an independent optional door slot', `(() => {
+    const s=AgyAnimeWallpaper.getSettings();
+    return s.openAnimTapToEnter===true && s.openAnimEnterSource==='none' && s.openAnimEnterUrl==='';
   })()`);
   await test('opening video options clamp duration and reject unsafe URLs without touching wallpaper', `(() => {
     AgyAnimeWallpaper.setOptions({openAnimDurationMs:1,openAnimSource:'url',openAnimUrl:'javascript:alert(1)'});
@@ -471,6 +475,143 @@ async function test(name, expression) {
     const saved=await new Promise((resolve,reject)=>{const tx=db.transaction('files'),r=tx.objectStore('files').get('active');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);}); db.close();
     return rejected && saved.name==='loop.webm' && saved.blob instanceof Blob && AgyAnimeWallpaper.getSettings().openAnimSource==='file' &&
       !AgyAnimeWallpaper.getSettings().openAnimEnabled && JSON.stringify(AgyAnimeWallpaper.getSettings().media)===JSON.stringify(before) && document.querySelector('#agy-anime-media video')===wallpaper;
+  })()`);
+  await test('idle and door files save concurrently into independent slots without replacing wallpaper', `(async () => {
+    const before=AgyAnimeWallpaper.getSettings().media;
+    await Promise.all([
+      AgyAnimeWallpaper.setOpenAnimationFile(animeVideoFile),
+      AgyAnimeWallpaper.setOpenAnimationFile(new File([animeVideoFile],'door.webm',{type:'video/webm'}),'enter')
+    ]);
+    const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('agy_anime_wallpaper_media_v1',1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
+    const slots=await Promise.all(['active','open-animation','open-animation-enter'].map(key=>new Promise((resolve,reject)=>{
+      const r=db.transaction('files').objectStore('files').get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);
+    })));db.close();
+    const s=AgyAnimeWallpaper.getSettings();
+    return slots.every(slot=>slot.blob instanceof Blob) && slots[1].name==='loop.webm' && slots[2].name==='door.webm' &&
+      s.openAnimSource==='file' && s.openAnimEnterSource==='file' && JSON.stringify(s.media)===JSON.stringify(before) &&
+      !JSON.stringify(JSON.parse(localStorage.getItem('agy_anime_wallpaper_v1'))).includes('blob:');
+  })()`);
+  await test('door URL form and tap toggle are independent, validate URLs, and allow removing a door clip', `(async () => {
+    AgyAnimeWallpaper.openPanel();
+    const tap=document.querySelector('#agy-anime-open-tap');
+    tap.checked=false;tap.dispatchEvent(new Event('change',{bubbles:true}));
+    const off=!AgyAnimeWallpaper.getSettings().openAnimTapToEnter;
+    tap.checked=true;tap.dispatchEvent(new Event('change',{bubbles:true}));
+    document.querySelector('#agy-anime-enter-url').value=location.origin+'/door.webm';
+    document.querySelector('#agy-anime-enter-url-form').dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}));
+    await wallpaperUntil(()=>!document.querySelector('#agy-anime-panel').hasAttribute('aria-busy'));
+    const saved=AgyAnimeWallpaper.getSettings();let rejected=false;
+    try { await AgyAnimeWallpaper.setOpenAnimationUrl('javascript:alert(1)','enter'); } catch(e) { rejected=true; }
+    document.querySelector('#agy-anime-enter-clear').click();
+    const removed=AgyAnimeWallpaper.getSettings().openAnimEnterSource==='none';
+    AgyAnimeWallpaper.closePanel();
+    return off && rejected && saved.openAnimTapToEnter && saved.openAnimSource==='file' &&
+      saved.openAnimEnterSource==='url' && saved.openAnimEnterUrl===location.origin+'/door.webm' && removed;
+  })()`);
+  await test('idle gate loops beyond the legacy duration with minimal prompt and top-right Skip', `(async () => {
+    AgyAnimeWallpaper.setOptions({openAnimTapToEnter:true,openAnimDurationMs:1500});
+    await AgyAnimeWallpaper.playOpenAnimation();
+    const overlay=document.querySelector('#agy-anime-open-animation'), video=overlay.querySelector('video');
+    await wallpaperUntil(()=>video.readyState>=2 && !video.paused);
+    video.dispatchEvent(new Event('ended'));
+    await new Promise(resolve=>setTimeout(resolve,1800));
+    const hint=overlay.querySelector('.agy-anime-open-hint'), skip=overlay.querySelector('button');
+    return overlay.isConnected && overlay.dataset.phase==='idle' && video.loop && video.muted && video.playsInline &&
+      hint.textContent==='Tap anywhere to enter' && getComputedStyle(hint).backgroundColor==='rgba(0, 0, 0, 0)' &&
+      getComputedStyle(hint).animationName==='agy-gate-breathe' && skip.getBoundingClientRect().top<80 &&
+      skip.getBoundingClientRect().right>innerWidth-80 && document.querySelector('#root').inert;
+  })()`);
+  await test('a single-video tap zooms through the gate and dissolves in 560ms without trapping input', `(async () => {
+    const overlay=document.querySelector('#agy-anime-open-animation'), video=overlay.querySelector('video'), start=performance.now();
+    overlay.click();
+    const zoom=overlay.classList.contains('is-zooming') && video.style.transform==='scale(1.16)' &&
+      overlay.style.transitionDuration==='560ms' && !document.querySelector('#root').inert && overlay.style.pointerEvents==='none';
+    await wallpaperUntil(()=>!overlay.isConnected);
+    return zoom && performance.now()-start>=520 && performance.now()-start<1100 && !video.getAttribute('src');
+  })()`);
+  await test('door URL crossfades on first tap, does not loop or cut at the old duration, and fades on ended', `(async () => {
+    await AgyAnimeWallpaper.setOpenAnimationUrl(location.origin+'/door.webm','enter');
+    await AgyAnimeWallpaper.playOpenAnimation();
+    const overlay=document.querySelector('#agy-anime-open-animation'), idle=overlay.querySelector('video'), door=overlay.querySelector('.agy-anime-enter-video');
+    await wallpaperUntil(()=>idle.readyState>=2 && door.readyState>=2);
+    const waiting=door.paused && door.style.opacity==='0';door.playbackRate=.25;overlay.click();
+    await wallpaperUntil(()=>!door.paused && door.style.opacity==='1');
+    await new Promise(resolve=>setTimeout(resolve,1700));
+    const playing=overlay.isConnected && overlay.dataset.phase==='entering' && idle.paused && !door.loop && door.muted && door.playsInline &&
+      door.src===location.origin+'/door.webm' && overlay.querySelector('.agy-anime-open-hint').hidden;
+    door.dispatchEvent(new Event('ended'));await wallpaperUntil(()=>!overlay.isConnected);
+    return waiting && playing && !idle.getAttribute('src') && !door.getAttribute('src') && !document.querySelector('#root').inert;
+  })()`);
+  await test('a second tap or Skip exits the door transition without waiting for ended', `(async () => {
+    for(const useSkip of [false,true]) {
+      await AgyAnimeWallpaper.playOpenAnimation();
+      const overlay=document.querySelector('#agy-anime-open-animation');
+      await wallpaperUntil(()=>Array.from(overlay.querySelectorAll('video')).every(video=>video.readyState>=2));
+      overlay.click();
+      if(useSkip)overlay.querySelector('button').click();else overlay.click();
+      if(overlay.style.pointerEvents!=='none')return false;
+      await wallpaperUntil(()=>!overlay.isConnected);
+    }
+    return true;
+  })()`);
+  await test('changing idle selection cannot cancel a concurrent door file save', `(async () => {
+    const pending=AgyAnimeWallpaper.setOpenAnimationFile(animeVideoFile,'enter');
+    await AgyAnimeWallpaper.setOpenAnimationUrl(location.origin+'/fixture.webm');await pending;
+    const s=AgyAnimeWallpaper.getSettings();
+    AgyAnimeWallpaper.setOptions({openAnimSource:'file',openAnimUrl:'',openAnimEnabled:true});
+    return s.openAnimSource==='url' && s.openAnimEnterSource==='file';
+  })()`);
+  await command('Page.reload'); await ready();
+  await test('both local video slots and tap-to-enter survive reload independently', `(async () => {
+    await wallpaperUntil(()=>!!document.querySelector('#agy-anime-open-animation .agy-anime-enter-video'));
+    const overlay=document.querySelector('#agy-anime-open-animation'), videos=Array.from(overlay.querySelectorAll('video'));
+    await wallpaperUntil(()=>videos.every(video=>video.readyState>=2));
+    const s=AgyAnimeWallpaper.getSettings(), okay=s.openAnimTapToEnter && s.openAnimSource==='file' && s.openAnimEnterSource==='file' &&
+      videos.every(video=>video.src.startsWith('blob:')) && videos[0].loop && videos[1].paused;
+    overlay.querySelector('button').click();await wallpaperUntil(()=>!overlay.isConnected);
+    AgyAnimeWallpaper.setOptions({openAnimEnabled:false,openAnimEnterSource:'none',openAnimEnterUrl:''});
+    return okay;
+  })()`);
+  await test('gate autoplay rejection leaves a one-tap escape instead of locking the app', `(async () => {
+    const play=HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play=function(){return Promise.reject(new DOMException('blocked','NotAllowedError'));};
+    try {
+      await AgyAnimeWallpaper.playOpenAnimation();await new Promise(resolve=>setTimeout(resolve,25));
+      const overlay=document.querySelector('#agy-anime-open-animation');overlay.click();
+      const released=!document.querySelector('#root').inert && overlay.style.pointerEvents==='none';
+      await wallpaperUntil(()=>!overlay.isConnected);return released;
+    } finally { HTMLMediaElement.prototype.play=play; }
+  })()`);
+  await test('invalid idle and door URLs remain skippable and never leave an invisible input blocker', `(async () => {
+    await AgyAnimeWallpaper.setOpenAnimationUrl(location.origin+'/invalid.webm');
+    await AgyAnimeWallpaper.playOpenAnimation();
+    let overlay=document.querySelector('#agy-anime-open-animation');
+    await wallpaperUntil(()=>!!overlay.querySelector('video').error);overlay.click();await wallpaperUntil(()=>!overlay.isConnected);
+    await AgyAnimeWallpaper.setOpenAnimationUrl(location.origin+'/fixture.webm');
+    await AgyAnimeWallpaper.setOpenAnimationUrl(location.origin+'/invalid.webm','enter');
+    await AgyAnimeWallpaper.playOpenAnimation();overlay=document.querySelector('#agy-anime-open-animation');
+    await wallpaperUntil(()=>overlay.querySelector('video').readyState>=2 && !!overlay.querySelector('.agy-anime-enter-video').error);
+    overlay.click();await wallpaperUntil(()=>!overlay.isConnected);
+    return !document.querySelector('#root').inert;
+  })()`);
+  await test('Skip is available before a pending IndexedDB preparation and late completion cannot remount', `(async () => {
+    AgyAnimeWallpaper.setOptions({openAnimSource:'file',openAnimUrl:'',openAnimEnterSource:'none'});
+    const transaction=IDBDatabase.prototype.transaction;let complete;
+    IDBDatabase.prototype.transaction=function(...args) {
+      const tx=transaction.apply(this,args);
+      if(this.name==='agy_anime_wallpaper_media_v1')tx.addEventListener('complete',event=>{event.stopImmediatePropagation();complete=()=>tx.oncomplete();},{once:true});
+      return tx;
+    };
+    try {
+      const pending=AgyAnimeWallpaper.playOpenAnimation(), overlay=document.querySelector('#agy-anime-open-animation');
+      await wallpaperUntil(()=>typeof complete==='function');overlay.querySelector('button').click();
+      const mounted=await pending;if(complete)complete();await new Promise(resolve=>setTimeout(resolve,25));
+      return mounted===false && !overlay.isConnected && !document.querySelector('#agy-anime-open-animation') && !document.querySelector('#root').inert;
+    } finally { IDBDatabase.prototype.transaction=transaction; }
+  })()`);
+  await test('opt-out preserves the legacy timed non-looping intro', `(() => {
+    AgyAnimeWallpaper.setOptions({openAnimTapToEnter:false,openAnimDurationMs:3800});
+    return !AgyAnimeWallpaper.getSettings().openAnimTapToEnter;
   })()`);
   await test('opening preview uses an actual non-looping muted inline video and fades on Skip', `(async () => {
     AgyAnimeWallpaper.openPanel(); const preview=document.querySelector('#agy-anime-open-preview'); preview.focus();

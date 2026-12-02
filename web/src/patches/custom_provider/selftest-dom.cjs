@@ -88,6 +88,60 @@ domTest('profile form saves, selects a fetched model and reports a tested connec
   } finally { f.close(); }
 });
 
+domTest('Settings saves a client identity and discloses the custom User-Agent field only when needed', () => {
+  const f = setup();
+  try {
+    const api = f.w.AgyCustomProvider;
+    api.openPanel('settings');
+    const form = f.doc.querySelector('#agy-cp-profile-form');
+    const identity = form.elements.namedItem('clientIdentity');
+    const custom = form.elements.namedItem('customUserAgent');
+    assert.ok(identity, 'Provider settings must expose a client identity selector');
+    assert.ok(custom);
+    assert.equal(identity.value, 'opencode');
+    assert.ok(custom.closest('[hidden]'));
+    identity.value = 'custom';
+    identity.dispatchEvent(new f.w.Event('change', { bubbles: true }));
+    assert.equal(custom.closest('[hidden]'), null);
+    custom.value = 'LocalCoder/7.0';
+    form.dispatchEvent(new f.w.Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(api.getActiveProvider().clientIdentity, 'custom');
+    assert.equal(api.getActiveProvider().customUserAgent, 'LocalCoder/7.0');
+    identity.value = 'claude-code';
+    identity.dispatchEvent(new f.w.Event('change', { bubbles: true }));
+    form.dispatchEvent(new f.w.Event('submit', { bubbles: true, cancelable: true }));
+    assert.equal(api.getActiveProvider().clientIdentity, 'claude-code');
+    assert.ok(custom.closest('[hidden]'));
+  } finally { f.close(); }
+});
+
+domTest('compact chat keeps advanced editors in Settings and has one integrated composer', () => {
+  const f = setup();
+  try {
+    const api = f.w.AgyCustomProvider;
+    api.saveProvider({ ...api.getTemplates()[0], model: 'one' });
+    api.openPanel();
+    const chat = f.doc.querySelector('#agy-cp-chat-panel');
+    const settings = f.doc.querySelector('#agy-cp-providers-panel');
+    const header = f.doc.querySelector('.agy-cp-header');
+    assert.ok(header.querySelector('[data-cp-tab="chat"]'));
+    assert.ok(header.querySelector('[data-cp-tab="providers"]'));
+    assert.ok(header.querySelector('#agy-cp-quick-model'));
+    assert.equal(chat.querySelector('#agy-cp-agent-prompt'), null);
+    assert.ok(settings.querySelector('#agy-cp-agent-prompt'));
+    assert.ok(settings.querySelector('#agy-cp-history'));
+    const send = f.doc.querySelector('#agy-cp-send');
+    assert.ok(send.closest('.agy-cp-prompt-row'));
+    assert.ok(send.closest('.agy-cp-prompt-row').querySelector('#agy-cp-prompt'));
+    assert.equal(f.doc.querySelector('.agy-cp-composer small'), null);
+    const previous = f.doc.querySelector('#agy-cp-prompt');
+    previous.value = 'unsent draft';
+    header.querySelector('[data-cp-tab="providers"]').click();
+    header.querySelector('[data-cp-tab="chat"]').click();
+    assert.equal(previous.value, 'unsent draft');
+  } finally { f.close(); }
+});
+
 domTest('chat streams to the drawer, preserves history, and code Copy copies literal text', async () => {
   const f = setup();
   try {
